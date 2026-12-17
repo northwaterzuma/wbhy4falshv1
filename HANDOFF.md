@@ -255,3 +255,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 Phase 0 交接文档：[docs/handoff/HANDOFF_PHASE_0.md](docs/handoff/HANDOFF_PHASE_0.md)。
 - 下一动作：交回规划评审后启动 Phase 1（原子持久化 + Job Object 进程树真取消 + 组件缓存 + 独立网站对话日志目录）。
 
+## v0.2 Phase 1：数据安全与稳定底座（2026-12-17）
+
+- 提交：`103b003b515681eec0989c8b9f0af375817d8482`（分支 `rustcatch/v0.2-chief-upgrade`）。
+- 本轮改动：新建 `site_log.rs`（独立网站对话日志目录 + `LogRedactor` 强制脱敏 + 14 天/200 MiB 自动清理）、`store.rs`（纯 Rust 原子 JSON+WAL 持久化 + 崩溃状态协调）、`process_tree.rs`（Windows Job Object / Unix PGID 进程树真取消）、`components.rs`（64 KiB 流式 SHA-256 + 元数据缓存），并重构 `runner.rs` 为有界并发池且全链路接线 `ui.rs`/`app.rs`/`main.rs`。
+- CI 实测（Run `49944362732`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **74 passed / 0 failed**（较 Phase 0 新增 7 项回归测试全过），0 warnings。
+- 本地实测 CI Windows 产物：`rustcatch.exe` 8.085 MB，带 `RUSTCATCH_DATA_DIR`/`RUSTCATCH_LOG_DIR` 启动 1500ms 存活（WorkingSet 110.45 MB），自动创建 `logs/retention.json` 与 `logs/daemon/daemon-2026-12-17.jsonl`。
+- 完整 Phase 1 交接文档：[docs/handoff/HANDOFF_PHASE_1.md](docs/handoff/HANDOFF_PHASE_1.md)。
+- 下一动作：交回规划评审后启动 Phase 2（原生 HTTP 多段 Range 下载引擎接线与双引擎路由）。
+
