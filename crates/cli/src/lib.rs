@@ -9,7 +9,7 @@ use mdm_app::{
 };
 use mdm_ipc::ErrorCode;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -524,24 +524,7 @@ fn ensure_service_and_send(
     }
 
     let daemon_bin = resolve_daemon_binary();
-    let mut cmd = Command::new(&daemon_bin);
-    cmd.arg("--headless")
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--log-dir")
-        .arg(log_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    if let Err(err) = cmd.spawn() {
+    if let Err(err) = spawn_headless_daemon(&daemon_bin, data_dir, log_dir) {
         return (
             3,
             serde_json::json!({
@@ -576,6 +559,158 @@ fn ensure_service_and_send(
             }
         }),
     )
+}
+
+/// Quotes one argument using standard Windows MSVC CommandLineToArgvW escaping rules.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn spawn_headless_daemon(daemon_bin: &Path, data_dir: &Path, log_dir: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Handle = *mut c_void;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(object: Handle) -> i32;
+    }
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let app_wide: Vec<u16> = daemon_bin
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let cmdline = format!(
+        "{} --headless --data-dir {} --log-dir {}",
+        quote_windows_arg(&daemon_bin.to_string_lossy()),
+        quote_windows_arg(&data_dir.to_string_lossy()),
+        quote_windows_arg(&log_dir.to_string_lossy()),
+    );
+    let mut cmd_wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+    // Explicitly pass bInheritHandles=FALSE so piped CLI callers (AI agents / Python / Node)
+    // do not block waiting on EOF from inherited stdout/stderr handles after the CLI exits.
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ptr(),
+            cmd_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe {
+        let _ = CloseHandle(pi.h_thread);
+        let _ = CloseHandle(pi.h_process);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_headless_daemon(daemon_bin: &Path, data_dir: &Path, log_dir: &Path) -> std::io::Result<()> {
+    use std::process::Stdio;
+    Command::new(daemon_bin)
+        .arg("--headless")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--log-dir")
+        .arg(log_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 fn wait_for_task(

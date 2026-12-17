@@ -266,3 +266,19 @@ fn test_cli_ipc_e2e_download_logs_limits_and_ui_sync() {
     let _ = std::mem::size_of::<RustCatchDesktopApp>();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn windows_arg_quoting_handles_spaces_quotes_and_trailing_slashes() {
+    use rustcatch_cli::quote_windows_arg;
+
+    assert_eq!(quote_windows_arg("--headless"), "--headless");
+    assert_eq!(quote_windows_arg(""), "\"\"");
+    assert_eq!(
+        quote_windows_arg(r"C:\Program Files\RustCatch\data\"),
+        r#""C:\Program Files\RustCatch\data\\""#
+    );
+    assert_eq!(
+        quote_windows_arg(r#"say "hello"\"#),
+        r#""say \"hello\"\\""#
+    );
+}
