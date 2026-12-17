@@ -317,3 +317,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 v0.3 Phase B 交接文档：[docs/handoff/HANDOFF_V03_PHASE_B.md](docs/handoff/HANDOFF_V03_PHASE_B.md)。
 - 下一动作：按既定计划启动 **v0.3 Phase C**（可编辑扩展名分类规则 + `runner` 代理路由与一键连通性测试）。
 
+## v0.3 Phase C：Options 扩展名分类规则、真实代理路由与一键测通（2026-12-17）
+
+- 提交：`9f49c4c`（可编辑分类规则 + `engine`/`runner` 代理接线 + `Options` 规则/测通界面 + `network test` CLI/IPC）、`b66e8ca`（日志脱敏断言与 `LogRedactor` 对齐）、`45cde3d`（修复 `network test --timeout-ms` 与全局 IPC 超时同名冲突），分支 `rustcatch/v0.3-roadmap`。
+- 本轮改动：在 `transfer.rs` 严格区分 `system`/`direct`（`.no_proxy()`）/`manual`（显式 `Proxy::all`，失败绝不静默直连）并新增脱敏 `test_network_connectivity()`；在 `runner.rs` 接线 `StartRequest` 代理参数到原生 HTTP 与 `yt-dlp` 并提供非阻塞测通任务；在 `model.rs`/`store.rs` 持久化 5 大类可编辑扩展名规则；在 `Options` 界面增加“测试代理连通性”与 5 类扩展名编辑框；同步 CLI `network test`、`config category_rules.*` 与 [agent.md](agent.md)，并新增 4 项测试。
+- CI 实测（Run `49989513346`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **101 passed / 0 failed**（35 个测试二进制，0 warnings）。
+- Windows `.exe` 真机实测：`run_v03c_exe_e2e.py` 7/7 全过——自定义 `iso` 规则自动归类 `压缩包 (Compressed)`、`network test --mode direct` 实测 204 (`1 ms`)、死代理 `--mode manual` 严格返回退出码 `10` 且响应掩码为 `http://***:***@...`、CLI 与日志零泄漏 `SecretPass123`；`rustcatch.exe --start-minimized` 空闲内存 **`112.46 MB`**、`CLEAN_EXIT_CODE=0`。
+- 完整 v0.3 Phase C 交接文档：[docs/handoff/HANDOFF_V03_PHASE_C.md](docs/handoff/HANDOFF_V03_PHASE_C.md)。
+- 下一动作：v0.3 A/B/C 三阶段均已交付验收，待用户决定是否合并 `rustcatch/v0.3-roadmap` 至 `main` 并发布 `v0.3.0`。
+
