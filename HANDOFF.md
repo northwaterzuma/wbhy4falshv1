@@ -299,3 +299,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整发布交接文档：[docs/handoff/HANDOFF_V020_RELEASE.md](docs/handoff/HANDOFF_V020_RELEASE.md)。
 - 下一动作：按既定 v0.3 优先级推进：Phase A（Windows 系统托盘常驻与开机自启）-> Phase B（浏览器扩展 + `nmhost` 真实嗅探联调）-> Phase C（`Options` 扩展名分类规则与代理一键测通）。
 
+## v0.3 Phase A：Windows 系统托盘常驻、关闭到托盘与开机自启（2026-12-17）
+
+- 提交：`b96eb76`（托盘+自启+`--start-minimized`+CLI `ui show/hide`）、`121656d`（后台 Reactor + HWND 直控唤醒）、`3eb4215`（隐藏态优雅退出码 `0`），分支 `rustcatch/v0.3-roadmap`。
+- 本轮改动：新增零外部依赖 `autostart.rs`（`HKCU\...\Run\RustCatch`）与 `tray.rs`（Win32 `Shell_NotifyIconW` 托盘图标、右键菜单、`TaskbarCreated` 重建及线程窗口显隐控制）；在 `main.rs` 引入 `SharedDesktopApp` + 零轮询 `rustcatch-reactor` 线程，解决主窗口 `SW_HIDE` 后 `eframe::update` 暂停造成的 IPC 与托盘点击冻结；扩展 `PersistedState`/`Options`/`agent.md`/CLI（`ui show`/`ui hide`/`config launch_at_startup`）并新增 4 项测试。
+- CI 实测（Run `49981348077`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **95 passed / 0 failed**（33 个测试二进制，0 warnings）。
+- Windows `.exe` 真机实测：`rustcatch.exe --start-minimized` 启动存活（`112.75 MB`，`tray_active=true`），完成 8 步 `ui show` / `ui hide` / 隐藏态 `ui status` / 隐藏态 `daemon stop` 全部秒返并 **`CLEAN_EXIT_CODE=0`**（`ENDPOINT_CLEANED_UP=True`），`run_v03a_exe_e2e.py` 8/8 零回归。
+- 完整 v0.3 Phase A 交接文档：[docs/handoff/HANDOFF_V03_PHASE_A.md](docs/handoff/HANDOFF_V03_PHASE_A.md)。
+- 下一动作：交回规划并启动 **v0.3 Phase B**（浏览器扩展 + `rustcatch-nmhost.exe` 真实 Chrome/Edge 嗅探联调）。
+
