@@ -58,6 +58,8 @@ pub enum AppAction {
     StopSelected,
     RemoveSelected,
     DeleteSelectedFiles,
+    OpenSelectedFile,
+    RevealSelectedFile,
     OpenOptions,
     OpenScheduler,
     OpenGrabber,
@@ -159,6 +161,10 @@ pub struct RustCatchDesktopApp {
     pub ipc_rx: Option<Receiver<PendingIpcCall>>,
     pub ipc_server: Option<ControlIpcServer>,
     pub pending_shutdown: bool,
+    pub table_state: crate::table_view::TaskTableState,
+    pub options_dir_input: String,
+    pub options_rate_limit_kbs: String,
+    pub options_proxy_input: String,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -200,6 +206,10 @@ impl Default for RustCatchDesktopApp {
             ipc_rx: None,
             ipc_server: None,
             pending_shutdown: false,
+            table_state: crate::table_view::TaskTableState::default(),
+            options_dir_input: default_download_directory(),
+            options_rate_limit_kbs: "0".to_string(),
+            options_proxy_input: String::new(),
         }
     }
 }
@@ -333,6 +343,10 @@ impl RustCatchDesktopApp {
             ipc_rx: None,
             ipc_server: None,
             pending_shutdown: false,
+            table_state: crate::table_view::TaskTableState::default(),
+            options_dir_input: default_download_directory(),
+            options_rate_limit_kbs: "0".to_string(),
+            options_proxy_input: String::new(),
         };
 
         match state_store.load() {
@@ -353,6 +367,7 @@ impl RustCatchDesktopApp {
                 app.default_download_dir = persisted.default_download_dir.clone();
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
+                app.sync_options_draft();
                 if reconciled > 0 {
                     let _ = state_store.save(&persisted);
                     let msg = format!(
@@ -497,6 +512,7 @@ impl RustCatchDesktopApp {
                     total_bytes,
                     speed_bps,
                 );
+                self.table_state.record_speed(&task_id, speed_bps);
                 let total_speed: u64 = self
                     .coordinator
                     .tasks
@@ -505,8 +521,8 @@ impl RustCatchDesktopApp {
                     .map(|t| t.speed_bps)
                     .sum();
                 self.status_message = format!(
-                    "下载中 | 全局速度: {:.1} KB/s",
-                    (total_speed as f64) / 1024.0
+                    "下载中 | 全局速度: {}",
+                    crate::theme::format_speed(total_speed)
                 );
                 self.push_log(
                     LogLevel::Progress,
@@ -970,6 +986,132 @@ impl RustCatchDesktopApp {
         }
     }
 
+    pub fn sync_options_draft(&mut self) {
+        self.options_dir_input = self
+            .default_download_dir
+            .clone()
+            .unwrap_or_else(default_download_directory);
+        let kbps = self.worker.global_rate_limit() / 1024;
+        self.options_rate_limit_kbs = kbps.to_string();
+        self.options_proxy_input = self.proxy_url.clone().unwrap_or_default();
+    }
+
+    pub fn apply_options(
+        &mut self,
+        default_download_dir: Option<String>,
+        default_max_connections: u8,
+        global_rate_limit_bps: u64,
+        network_mode: String,
+        proxy_url: Option<String>,
+        close_to_tray: bool,
+    ) {
+        self.default_download_dir = default_download_dir.and_then(|d| {
+            let trimmed = d.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        self.default_max_connections = default_max_connections.clamp(1, 16);
+        self.worker.set_global_rate_limit(global_rate_limit_bps);
+        self.network_mode = match network_mode.trim() {
+            "direct" | "proxy" | "system" => network_mode.trim().to_string(),
+            _ => "system".to_string(),
+        };
+        self.proxy_url = proxy_url.and_then(|p| {
+            let trimmed = p.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        self.close_to_tray = close_to_tray;
+        self.sync_options_draft();
+        self.persist_state();
+        self.status_message = format!(
+            "设置已保存：连接数={}, 全局限速={}, 模式={}",
+            self.default_max_connections,
+            if global_rate_limit_bps == 0 {
+                "不限".to_string()
+            } else {
+                crate::theme::format_speed(global_rate_limit_bps)
+            },
+            self.network_mode
+        );
+    }
+
+    pub fn open_selected_task_file(&mut self, reveal: bool) {
+        let Some(task_id) = self.selected_task_ids.first().cloned() else {
+            self.status_message = "请先选择一个任务".to_string();
+            return;
+        };
+        let Some(task) = self.coordinator.tasks.get(&task_id) else {
+            return;
+        };
+        let artifact = task.owned_artifact_paths.last().map(PathBuf::from);
+        let fallback_dir = task.output.directory_ref.as_deref().map(PathBuf::from);
+
+        let target = if let Some(ref file_path) = artifact {
+            if file_path.exists() {
+                Some((file_path.clone(), true))
+            } else if reveal {
+                fallback_dir.filter(|d| d.exists()).map(|d| (d, false))
+            } else {
+                None
+            }
+        } else if reveal {
+            fallback_dir.filter(|d| d.exists()).map(|d| (d, false))
+        } else {
+            None
+        };
+
+        let Some((path, is_file)) = target else {
+            self.status_message = "目标文件或目录不存在（可能尚未下载完成或已被移动）".to_string();
+            return;
+        };
+
+        let spawn_res = {
+            #[cfg(windows)]
+            {
+                if reveal && is_file {
+                    std::process::Command::new("explorer")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn()
+                } else if reveal {
+                    std::process::Command::new("explorer").arg(&path).spawn()
+                } else {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", ""])
+                        .arg(&path)
+                        .spawn()
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mut cmd = std::process::Command::new("open");
+                if reveal && is_file {
+                    cmd.arg("-R");
+                }
+                cmd.arg(&path).spawn()
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let open_path = if reveal && is_file {
+                    path.parent().unwrap_or(&path)
+                } else {
+                    &path
+                };
+                std::process::Command::new("xdg-open").arg(open_path).spawn()
+            }
+        };
+
+        if let Err(err) = spawn_res {
+            self.status_message = format!("打开失败: {}", err);
+        }
+    }
+
     pub fn apply_action(&mut self, action: AppAction) {
         match action {
             AppAction::OpenAddUrl => {
@@ -991,7 +1133,10 @@ impl RustCatchDesktopApp {
             AppAction::DeleteSelectedFiles => {
                 self.status_message = "删除文件需要显式二次确认；此入口不直接删除文件".to_string();
             }
+            AppAction::OpenSelectedFile => self.open_selected_task_file(false),
+            AppAction::RevealSelectedFile => self.open_selected_task_file(true),
             AppAction::OpenOptions => {
+                self.sync_options_draft();
                 self.open_dialog = Some(UiDialog::Options);
                 self.status_message = "已打开“选项”窗口".to_string();
             }

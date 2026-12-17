@@ -13,7 +13,9 @@ pub mod scheduler;
 pub mod site_log;
 pub mod store;
 pub mod sync;
+pub mod table_view;
 pub mod task_coordinator;
+pub mod theme;
 pub mod ui;
 
 pub use batch::*;
@@ -29,5 +31,7 @@ pub use scheduler::*;
 pub use site_log::*;
 pub use store::*;
 pub use sync::*;
+pub use table_view::*;
 pub use task_coordinator::*;
+pub use theme::*;
 pub use ui::*;

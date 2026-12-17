@@ -1,7 +1,8 @@
-use crate::ui::{
-    AppAction, LogLevel, RustCatchDesktopApp, UiDialog, compute_toolbar_states,
-    task_matches_category,
+use crate::table_view::{
+    build_sorted_visible_ids, compute_category_counts, paint_task_progress_canvas, show_task_table,
 };
+use crate::theme::format_speed;
+use crate::ui::{AppAction, LogLevel, RustCatchDesktopApp, UiDialog, compute_toolbar_states};
 use mdm_ipc::TaskSnapshot;
 use std::time::Duration;
 
@@ -52,9 +53,6 @@ impl eframe::App for RustCatchDesktopApp {
                     ui.separator();
                     if ui.button("计划任务 / 队列").clicked() {
                         action = Some(AppAction::OpenScheduler);
-                    }
-                    if ui.button("站点抓取").clicked() {
-                        action = Some(AppAction::OpenGrabber);
                     }
                 });
                 ui.menu_button("查看(V)", |ui| {
@@ -177,22 +175,27 @@ impl eframe::App for RustCatchDesktopApp {
                 {
                     action = Some(AppAction::StopQueue);
                 }
-                if ui
-                    .add_enabled(states.can_open_grabber, egui::Button::new("站点抓取"))
-                    .clicked()
-                {
-                    action = Some(AppAction::OpenGrabber);
-                }
                 if ui.button("日志").clicked() {
                     action = Some(AppAction::OpenTaskLog);
+                }
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.table_state.search_query)
+                        .desired_width(140.0)
+                        .hint_text("搜索文件名/地址"),
+                );
+                if !self.table_state.search_query.is_empty() && ui.small_button("×").clicked() {
+                    self.table_state.search_query.clear();
                 }
             });
         });
 
+        let cat_counts = compute_category_counts(&self.coordinator.tasks);
         egui::SidePanel::left("idm_category_tree")
-            .exact_width(180.0)
+            .exact_width(185.0)
             .show(ctx, |ui| {
                 ui.heading("分类 (Categories)");
+                ui.add_space(4.0);
                 for category in [
                     "所有下载 (All Downloads)",
                     "未完成 (Unfinished)",
@@ -205,12 +208,7 @@ impl eframe::App for RustCatchDesktopApp {
                     "主队列 (Main Queue)",
                     "同步队列 (Sync Queue)",
                 ] {
-                    let count = self
-                        .coordinator
-                        .tasks
-                        .values()
-                        .filter(|task| task_matches_category(task, category))
-                        .count();
+                    let count = cat_counts.for_category(category);
                     let label = format!("{} ({})", category, count);
                     if ui
                         .selectable_label(self.selected_category == category, label)
@@ -221,13 +219,40 @@ impl eframe::App for RustCatchDesktopApp {
                 }
             });
 
+        let (active_count, total_speed) = self.coordinator.tasks.values().fold(
+            (0usize, 0u64),
+            |(cnt, spd), task| {
+                if matches!(
+                    task.state,
+                    mdm_ipc::TaskState::Running
+                        | mdm_ipc::TaskState::Resolving
+                        | mdm_ipc::TaskState::Finishing
+                ) {
+                    (cnt + 1, spd.saturating_add(task.speed_bps))
+                } else {
+                    (cnt, spd)
+                }
+            },
+        );
+        let global_limit = self.worker.global_rate_limit();
+
         egui::TopBottomPanel::bottom("idm_status_bar")
             .exact_height(24.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(&self.status_message);
                     ui.separator();
-                    ui.label(format!("任务总数: {}", self.coordinator.tasks.len()));
+                    ui.monospace(format!("总速度: {}", format_speed(total_speed)));
+                    if global_limit > 0 {
+                        ui.separator();
+                        ui.monospace(format!("限速: {}", format_speed(global_limit)));
+                    }
+                    ui.separator();
+                    ui.label(format!(
+                        "活跃: {} / 总计: {}",
+                        active_count,
+                        self.coordinator.tasks.len()
+                    ));
                     if let Some(last) = self.log_lines.last() {
                         ui.separator();
                         ui.label(format!("最近日志 {}: {}", last.time, last.message));
@@ -236,89 +261,50 @@ impl eframe::App for RustCatchDesktopApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("任务列表 (紧凑视图 24px 行高)");
-            ui.horizontal(|ui| {
-                ui.label("提示：单击选中，Ctrl/Shift 多选；右键打开任务菜单");
-            });
-            let rows: Vec<(String, TaskSnapshot)> = self
-                .coordinator
-                .tasks
-                .values()
-                .filter(|task| task_matches_category(task, &self.selected_category))
-                .map(|task| (task.task_id.clone(), task.to_snapshot()))
-                .collect();
-            ui.label(format!(
-                "当前分类: {} | 显示 {} / {} 个任务",
-                self.selected_category,
-                rows.len(),
-                self.coordinator.tasks.len()
-            ));
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if rows.is_empty() {
-                    ui.label("该分类下暂无任务。");
-                }
-                for (task_id, snap) in rows {
-                    let is_selected = self.selected_task_ids.contains(&task_id);
-                    let response = ui.selectable_label(
-                        is_selected,
-                        format!(
-                            "{} | {:?} | {} B | {}",
-                            snap.display_name,
-                            snap.state,
-                            snap.bytes_received.0,
-                            snap.source_display
-                        ),
-                    );
-                    if response.clicked() {
-                        let modifiers = ui.input(|input| input.modifiers);
-                        if modifiers.ctrl || modifiers.shift {
-                            if let Some(position) =
-                                self.selected_task_ids.iter().position(|id| id == &task_id)
-                            {
-                                self.selected_task_ids.remove(position);
-                            } else {
-                                self.selected_task_ids.push(task_id.clone());
-                            }
-                        } else {
-                            self.selected_task_ids = vec![task_id.clone()];
-                        }
-                    }
-                    response.context_menu(|ui| {
-                        if ui.button("恢复").clicked() {
-                            action = Some(AppAction::ResumeSelected);
-                        }
-                        if ui.button("停止").clicked() {
-                            action = Some(AppAction::StopSelected);
-                        }
-                        if ui.button("下载信息").clicked() {
-                            action = Some(AppAction::OpenDownloadInfo);
-                        }
-                        if ui.button("日志").clicked() {
-                            action = Some(AppAction::OpenTaskLog);
-                        }
-                        if ui.button("移除记录").clicked() {
-                            action = Some(AppAction::RemoveSelected);
-                        }
-                    });
-                }
-            });
+            if let Some(table_action) = show_task_table(
+                ui,
+                &self.coordinator.tasks,
+                &self.selected_category,
+                &mut self.selected_task_ids,
+                &mut self.table_state,
+            ) {
+                action = Some(table_action);
+            }
         });
+
+        if action.is_none() && !ctx.wants_keyboard_input() {
+            let (ctrl_n, del_key, ctrl_a, esc_key) = ctx.input(|i| {
+                (
+                    i.modifiers.command && i.key_pressed(egui::Key::N),
+                    i.key_pressed(egui::Key::Delete),
+                    i.modifiers.command && i.key_pressed(egui::Key::A),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if ctrl_n {
+                action = Some(AppAction::OpenAddUrl);
+            } else if del_key && !self.selected_task_ids.is_empty() {
+                action = Some(AppAction::RemoveSelected);
+            } else if ctrl_a {
+                self.selected_task_ids = build_sorted_visible_ids(
+                    &self.coordinator.tasks,
+                    &self.selected_category,
+                    &self.table_state.search_query,
+                    self.table_state.sort_column,
+                    self.table_state.sort_direction,
+                );
+            } else if esc_key && self.open_dialog.is_some() {
+                action = Some(AppAction::CloseDialog);
+            }
+        }
 
         if let Some(action) = action {
             self.apply_action(action);
         }
         self.show_dialogs(ctx);
 
-        let any_running = self.coordinator.tasks.values().any(|task| {
-            matches!(
-                task.state,
-                mdm_ipc::TaskState::Running
-                    | mdm_ipc::TaskState::Resolving
-                    | mdm_ipc::TaskState::Finishing
-            )
-        });
-        if any_running {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        if active_count > 0 {
+            ctx.request_repaint_after(Duration::from_millis(1000));
         }
     }
 }
@@ -432,6 +418,16 @@ impl RustCatchDesktopApp {
                     .resizable(false)
                     .default_width(560.0)
                     .show(ctx, |ui| {
+                        if let Some(task_id) = self.pending_task_id.as_ref()
+                            && let Some(task) = self.coordinator.tasks.get(task_id)
+                        {
+                            paint_task_progress_canvas(
+                                ui,
+                                task,
+                                self.table_state.speed_history.get(task_id),
+                            );
+                            ui.add_space(6.0);
+                        }
                         ui.label("地址");
                         ui.label(&pending_url);
                         ui.separator();
@@ -494,21 +490,89 @@ impl RustCatchDesktopApp {
                 }
             }
             UiDialog::Options => {
+                let mut dir_input = self.options_dir_input.clone();
+                let mut max_conn = self.default_max_connections.clamp(1, 16) as u32;
+                let mut rate_kbs = self.options_rate_limit_kbs.clone();
+                let mut net_mode = self.network_mode.clone();
+                let mut proxy_input = self.options_proxy_input.clone();
                 let mut close_to_tray = self.close_to_tray;
-                let mut close = false;
+                let dialogue_dir = self.log_store.site_dialogue_dir();
+                let mut save = false;
+                let mut cancel = false;
+
                 egui::Window::new("选项 (Options)")
                     .open(&mut keep_open)
                     .resizable(false)
-                    .default_width(420.0)
+                    .default_width(520.0)
                     .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("默认保存目录");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut dir_input)
+                                    .desired_width(340.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("默认单任务最大连接数");
+                            ui.add(egui::Slider::new(&mut max_conn, 1..=16));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("全局限速 (KB/s，0 为不限)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rate_kbs)
+                                    .desired_width(120.0),
+                            );
+                        });
+                        egui::ComboBox::from_label("网络模式")
+                            .selected_text(&net_mode)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut net_mode, "system".to_string(), "system (系统代理)");
+                                ui.selectable_value(&mut net_mode, "direct".to_string(), "direct (直连)");
+                                ui.selectable_value(&mut net_mode, "proxy".to_string(), "proxy (自定义代理)");
+                            });
+                        ui.horizontal(|ui| {
+                            ui.label("自定义代理地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut proxy_input)
+                                    .desired_width(310.0)
+                                    .hint_text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"),
+                            );
+                        });
                         ui.checkbox(&mut close_to_tray, "关闭窗口时最小化到托盘");
-                        ui.label("常规 / 文件类型 / 连接 / 保存目录 / 下载 / 代理 / 站点登录 / 声音：配置页将随 P5 继续补齐");
-                        if ui.button("关闭").clicked() {
-                            close = true;
-                        }
+                        ui.separator();
+                        ui.label(format!("网站对话日志目录: {}", dialogue_dir.display()));
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("保存并应用").clicked() {
+                                save = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+                        });
                     });
+
+                self.options_dir_input = dir_input;
+                self.options_rate_limit_kbs = rate_kbs;
+                self.options_proxy_input = proxy_input;
+                self.default_max_connections = (max_conn as u8).clamp(1, 16);
+                self.network_mode = net_mode;
                 self.close_to_tray = close_to_tray;
-                if close {
+
+                if save {
+                    let parsed_kbs = self
+                        .options_rate_limit_kbs
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    let bps = parsed_kbs.saturating_mul(1024);
+                    let dir = Some(self.options_dir_input.clone());
+                    let max_c = self.default_max_connections;
+                    let mode = self.network_mode.clone();
+                    let proxy = Some(self.options_proxy_input.clone());
+                    self.apply_options(dir, max_c, bps, mode, proxy, close_to_tray);
+                    keep_open = false;
+                } else if cancel {
                     keep_open = false;
                 }
             }

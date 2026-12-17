@@ -1,22 +1,79 @@
-//! 中文字体加载：egui 默认字体（ProggyClean/Hack）不含 CJK 字形，
-//! 不注册中文字体时菜单/状态栏的中文会显示为豆腐块或乱码。
-//! 打包字体为 Noto Sans SC（OFL-1.1）的 GB2312 常用字子集，保证离线可用。
+//! 中文字体加载：egui 默认字体（Hack / Ubuntu-Light）不含 CJK 字形。
+//! - Proportional 族以打包的 Noto Sans SC 子集为首选，辅以本机安全系统 CJK 回退与默认西文字体。
+//! - Monospace 族保留 egui 原生等宽字体（Hack）在第 0 位，确保速度/大小/百分比数字水平不抖动，
+//!   并将 Noto Sans SC（及系统 CJK 回退）放在后方承接中文字符。
 
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
+use std::path::Path;
 
 const CJK_FONT: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSC-subset.ttf");
+const MAX_SYSTEM_FONT_BYTES: u64 = 32 * 1024 * 1024;
 
-/// 把中文字体设为 Proportional 与 Monospace 的首选字体。
-pub fn install_chinese_font(ctx: &eframe::egui::Context) {
+fn try_load_system_cjk_font() -> Option<Vec<u8>> {
+    let candidates: &[&str] = &[
+        #[cfg(windows)]
+        r"C:\Windows\Fonts\msyh.ttc",
+        #[cfg(windows)]
+        r"C:\Windows\Fonts\simhei.ttf",
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/PingFang.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttf",
+    ];
+    for candidate in candidates {
+        let path = Path::new(candidate);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SYSTEM_FONT_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// 构造应用字体定义；测试可传 `load_system_fallback = false` 保持纯内存确定性。
+pub fn build_font_definitions(load_system_fallback: bool) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts
         .font_data
         .insert("NotoSansSC".to_owned(), FontData::from_static(CJK_FONT));
 
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        let list = fonts.families.entry(family).or_default();
-        list.insert(0, "NotoSansSC".to_owned());
+    let has_system = if load_system_fallback {
+        if let Some(bytes) = try_load_system_cjk_font() {
+            fonts
+                .font_data
+                .insert("SystemCJK".to_owned(), FontData::from_owned(bytes));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    prop.insert(0, "NotoSansSC".to_owned());
+    if has_system {
+        prop.insert(1, "SystemCJK".to_owned());
     }
 
-    ctx.set_fonts(fonts);
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    // 保持 egui 原生等宽西文/数字字体在第 0 位，避免吞吐与大小列数字抖动
+    mono.push("NotoSansSC".to_owned());
+    if has_system {
+        mono.push("SystemCJK".to_owned());
+    }
+
+    fonts
+}
+
+/// 安装 IDM 浅色界面字体配置（Proportional 中文优先 + Monospace 等宽数字对齐）。
+pub fn install_chinese_font(ctx: &eframe::egui::Context) {
+    ctx.set_fonts(build_font_definitions(true));
 }

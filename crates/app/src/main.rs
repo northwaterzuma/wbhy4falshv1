@@ -63,11 +63,13 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             mdm_app::fonts::install_chinese_font(&cc.egui_ctx);
+            mdm_app::theme::apply_idm_light_theme(&cc.egui_ctx);
             let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
             let wake_ctx = cc.egui_ctx.clone();
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 wake_ctx.request_repaint();
             });
+            app.worker.set_wake_callback(Arc::clone(&wake_cb));
             if let Err(err) = app.attach_ipc_server(&data_dir, &log_dir, Some(wake_cb)) {
                 app.log_store.append_daemon(
                     "error",

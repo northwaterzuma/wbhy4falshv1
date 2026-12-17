@@ -133,9 +133,28 @@ struct DispatcherState {
 }
 
 #[derive(Clone)]
+struct WorkerEventSender {
+    tx: Sender<WorkerEvent>,
+    wake_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+}
+
+impl WorkerEventSender {
+    fn send(&self, event: WorkerEvent) -> Result<(), mpsc::SendError<WorkerEvent>> {
+        let res = self.tx.send(event);
+        if res.is_ok() {
+            let cb = self.wake_cb.lock().ok().and_then(|g| g.clone());
+            if let Some(cb) = cb {
+                cb();
+            }
+        }
+        res
+    }
+}
+
+#[derive(Clone)]
 pub struct WorkerHandle {
     state: Arc<(Mutex<DispatcherState>, Condvar)>,
-    event_tx: Sender<WorkerEvent>,
+    event_tx: WorkerEventSender,
     rate_limiter: SharedRateLimiter,
     rate_limit_bps: Arc<AtomicU64>,
 }
@@ -180,6 +199,12 @@ impl WorkerHandle {
     pub fn global_rate_limit(&self) -> u64 {
         self.rate_limit_bps.load(Ordering::Relaxed)
     }
+
+    pub fn set_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.event_tx.wake_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
 }
 
 pub fn spawn_worker() -> (WorkerHandle, Receiver<WorkerEvent>) {
@@ -195,7 +220,12 @@ pub fn spawn_worker_with_config(
     max_concurrent: usize,
 ) -> (WorkerHandle, Receiver<WorkerEvent>) {
     let concurrency = max_concurrent.clamp(1, 8);
-    let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+    let (raw_tx, event_rx) = mpsc::channel::<WorkerEvent>();
+    let wake_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(Mutex::new(None));
+    let event_tx = WorkerEventSender {
+        tx: raw_tx,
+        wake_cb,
+    };
     let state = Arc::new((
         Mutex::new(DispatcherState {
             pending: VecDeque::new(),
@@ -275,7 +305,7 @@ pub fn spawn_worker_with_config(
     )
 }
 
-fn log(event_tx: &Sender<WorkerEvent>, task_id: &str, message: impl Into<String>) {
+fn log(event_tx: &WorkerEventSender, task_id: &str, message: impl Into<String>) {
     let redacted = LogRedactor::redact_free_text(&message.into());
     let _ = event_tx.send(WorkerEvent::Log {
         task_id: task_id.to_string(),
@@ -283,7 +313,7 @@ fn log(event_tx: &Sender<WorkerEvent>, task_id: &str, message: impl Into<String>
     });
 }
 
-fn fail(event_tx: &Sender<WorkerEvent>, task_id: &str, attempt_id: &str, error: ErrorDetail) {
+fn fail(event_tx: &WorkerEventSender, task_id: &str, attempt_id: &str, error: ErrorDetail) {
     let _ = event_tx.send(WorkerEvent::Failed {
         task_id: task_id.to_string(),
         attempt_id: attempt_id.to_string(),
@@ -430,7 +460,7 @@ fn finalize_output(
 
 fn handle_native_http_request(
     request: StartRequest,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &WorkerEventSender,
     log_store: &Arc<SiteLogStore>,
     rate_limiter: &SharedRateLimiter,
     tokio_rt: &Arc<tokio::runtime::Runtime>,
@@ -565,7 +595,7 @@ enum RunOnceOutcome {
 
 fn handle_request(
     request: StartRequest,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &WorkerEventSender,
     log_store: &Arc<SiteLogStore>,
     cache: &Arc<ComponentVerificationCache>,
     rate_limiter: &SharedRateLimiter,
