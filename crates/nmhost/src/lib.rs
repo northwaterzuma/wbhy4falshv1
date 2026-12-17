@@ -1,10 +1,30 @@
 //! Native Messaging Host (`com.rustcatch.bridge`) framing and 4-stage `hello` authentication.
 
-use mdm_app::{CaptureRegistry, ContextRecord, TaskCoordinator};
+use mdm_app::{CaptureRegistry, ContextRecord, ControlIpcClient, TaskCoordinator};
 use mdm_ipc::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Loads `allowed_origins` from a `com.rustcatch.bridge.json` Native Messaging manifest file.
+pub fn load_allowed_origins_from_manifest(manifest_path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(manifest_path) else {
+        return Vec::new();
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    json.get("allowed_origins")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 pub struct NativeHostSession {
     pub allowed_extension_origins: Vec<String>,
@@ -15,6 +35,8 @@ pub struct NativeHostSession {
     pub active_challenges: BTreeMap<String, (String, String, u64)>, // challenge_id -> (instance_id, nonce, expires_at_ms)
     pub coordinator: TaskCoordinator,
     pub capture_registry: CaptureRegistry,
+    pub core_data_dir: Option<PathBuf>,
+    pub core_log_dir: Option<PathBuf>,
 }
 
 impl NativeHostSession {
@@ -28,6 +50,103 @@ impl NativeHostSession {
             active_challenges: BTreeMap::new(),
             coordinator: TaskCoordinator::new(),
             capture_registry: CaptureRegistry::new(),
+            core_data_dir: None,
+            core_log_dir: None,
+        }
+    }
+
+    pub fn set_core_forward_dirs(&mut self, data_dir: PathBuf, log_dir: PathBuf) {
+        self.core_data_dir = Some(data_dir);
+        self.core_log_dir = Some(log_dir);
+    }
+
+    fn forward_task_to_core(&self, task_id: &str) -> Result<serde_json::Value, String> {
+        let Some(ref data_dir) = self.core_data_dir else {
+            return Err("Core IPC forwarding is not configured".to_string());
+        };
+        let Some(task) = self.coordinator.tasks.get(task_id) else {
+            return Err(format!("Local bridge task '{}' not found", task_id));
+        };
+        let mut args = serde_json::Map::new();
+        args.insert(
+            "url".to_string(),
+            serde_json::Value::String(task.worker_source_url.clone()),
+        );
+        if !task.output.file_name_hint.trim().is_empty() {
+            args.insert(
+                "filename".to_string(),
+                serde_json::Value::String(task.output.file_name_hint.clone()),
+            );
+        }
+        if let Some(ref dir) = task.output.directory_ref {
+            args.insert(
+                "out_dir".to_string(),
+                serde_json::Value::String(dir.clone()),
+            );
+        }
+        args.insert(
+            "queue".to_string(),
+            serde_json::Value::String(task.queue_id.clone()),
+        );
+        args.insert(
+            "idempotency_key".to_string(),
+            serde_json::Value::String(task.idempotency_key.clone()),
+        );
+
+        let resp = ControlIpcClient::send_request(
+            data_dir,
+            "task.add",
+            serde_json::Value::Object(args),
+            5000,
+        )
+        .map_err(|e| format!("{:?}", e))?;
+        if resp.ok {
+            Ok(resp.data.unwrap_or_else(|| serde_json::json!({})))
+        } else {
+            let msg = resp
+                .error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .unwrap_or_else(|| "Core task.add rejected".to_string());
+            Err(msg)
+        }
+    }
+
+    fn maybe_attach_core_forward(&self, resp: &mut BrowserBridgeResponse) {
+        if self.core_data_dir.is_none() {
+            return;
+        }
+        let Some(ref local_task_id) = resp.task_id else {
+            return;
+        };
+        let outcome = self.forward_task_to_core(local_task_id);
+        let obj = resp
+            .data
+            .get_or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = obj.as_object_mut() {
+            match outcome {
+                Ok(core_val) => {
+                    map.insert("forwarded_to_core".to_string(), serde_json::Value::Bool(true));
+                    if let Some(cid) = core_val
+                        .get("snapshot")
+                        .and_then(|s| s.get("task_id"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| core_val.get("task_id").and_then(|v| v.as_str()))
+                    {
+                        map.insert(
+                            "core_task_id".to_string(),
+                            serde_json::Value::String(cid.to_string()),
+                        );
+                    }
+                }
+                Err(err) => {
+                    map.insert("forwarded_to_core".to_string(), serde_json::Value::Bool(false));
+                    map.insert(
+                        "forward_error".to_string(),
+                        serde_json::Value::String(err),
+                    );
+                }
+            }
         }
     }
 
@@ -224,8 +343,12 @@ impl NativeHostSession {
                 // Only a trusted native-extension caller may assert browser cancellation.
                 let cancelled = req.payload["browser_cancel_confirmed"].as_bool().unwrap_or(false);
                 let caller = self.bridge_caller(&authed_instance_id, &authed_profile_id);
-                self.coordinator.commit_handoff(&caller, &req.request_id, &req.idempotency_key,
-                    &task_id, expected_revision, &token, dl_id, cancelled, now_epoch_ms)
+                let mut resp = self.coordinator.commit_handoff(&caller, &req.request_id, &req.idempotency_key,
+                    &task_id, expected_revision, &token, dl_id, cancelled, now_epoch_ms);
+                if resp.status == ResponseStatus::Queued {
+                    self.maybe_attach_core_forward(&mut resp);
+                }
+                resp
             }
             "handoff.status" => {
                 let caller = self.bridge_caller(&authed_instance_id, &authed_profile_id);
@@ -253,8 +376,15 @@ impl NativeHostSession {
                 let network_profile_id = req.payload["network_profile_id"].as_str().unwrap_or("system-default").to_string();
                 let media_intent: Option<MediaIntent> = serde_json::from_value(req.payload["media_intent"].clone()).ok();
                 let caller = self.bridge_caller(&authed_instance_id, &authed_profile_id);
-                self.coordinator.add_task(&caller, &req.request_id, &req.idempotency_key,
-                    &source, output, context_ref, network_profile_id, media_intent)
+                let mut resp = self.coordinator.add_task(&caller, &req.request_id, &req.idempotency_key,
+                    &source, output, context_ref, network_profile_id, media_intent);
+                if matches!(
+                    resp.status,
+                    ResponseStatus::Accepted | ResponseStatus::Ok | ResponseStatus::Queued
+                ) {
+                    self.maybe_attach_core_forward(&mut resp);
+                }
+                resp
             }
             "task.get" => {
                 let task_id = req.payload["task_id"].as_str().unwrap_or_default();

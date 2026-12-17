@@ -1,21 +1,323 @@
 // RustCatch MV3 Background Service Worker
 // Implements:
-// 1. 4-stage Native Messaging hello handshake (negotiate -> enroll -> challenge -> prove)
+// 1. 4-stage Native Messaging hello handshake (negotiate -> enroll -> challenge -> prove) via WebCrypto HMAC-SHA256
 // 2. Two-phase download handoff (pause browser -> handoff.prepare -> confirm cancel -> handoff.commit; safe abort fallback)
-// 3. Phase A Cat-Catch getData(tabId) external API bridge + Phase B integrated media resource sniffer with nav_epoch isolation
+// 3. Integrated media sniffer with nav_epoch isolation, auto-intercept toggle, context menu & Cat-Catch bridge
 
 const NATIVE_HOST_NAME = "com.rustcatch.bridge";
 const MAX_FRAME_BYTES = 262144;
 const KNOWN_REPLAYABLE_EXTENSIONS = [".zip", ".7z", ".rar", ".tar.gz", ".iso", ".exe", ".msi", ".dmg", ".pdf", ".mp4", ".mkv"];
+const MAX_CANDIDATES_PER_TAB = 100;
 
 const tabNavEpoch = new Map(); // tabId -> nav_epoch integer
+const tabMediaCandidates = new Map(); // tabId -> Map<url, candidate>
+let autoInterceptEnabled = true;
 
-chrome.webNavigation.onCommitted.addListener((details) => {
-  if (details.frameId === 0) {
-    const prev = tabNavEpoch.get(details.tabId) || 0;
-    tabNavEpoch.set(details.tabId, prev + 1);
+function getNavEpoch(tabId) {
+  return tabNavEpoch.get(tabId) || 1;
+}
+
+function bumpNavEpoch(tabId) {
+  const next = getNavEpoch(tabId) + 1;
+  tabNavEpoch.set(tabId, next);
+  tabMediaCandidates.delete(tabId);
+  return next;
+}
+
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
-});
+  return out;
+}
+
+function bytesToHex(bytes) {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function computeHelloProofHex(secretHex, protocolVersion, challengeId, nonce, callerOrigin, instanceId) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    hexToBytes(secretHex),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const msg = `${protocolVersion}|${challengeId}|${nonce}|${callerOrigin}|${instanceId}`;
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(msg));
+  return bytesToHex(new Uint8Array(sig));
+}
+
+function isMediaResourceUrl(url, headers) {
+  if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+    return null;
+  }
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    // Filter raw googlevideo media chunks; canonical YouTube page goes via yt-dlp.
+    if (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) {
+      return null;
+    }
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (lowerPath.endsWith(".m3u8")) return "hls";
+    if (lowerPath.endsWith(".mpd")) return "dash";
+    if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v")) return "mp4";
+    if (lowerPath.endsWith(".webm")) return "webm";
+  } catch (_) {
+    return null;
+  }
+  if (Array.isArray(headers)) {
+    const ct = headers.find((h) => h.name && h.name.toLowerCase() === "content-type");
+    const val = (ct && ct.value ? ct.value : "").toLowerCase();
+    if (val.includes("application/vnd.apple.mpegurl") || val.includes("application/x-mpegurl")) return "hls";
+    if (val.includes("application/dash+xml")) return "dash";
+    if (val.startsWith("video/")) return val.slice(6).split(";")[0] || "video";
+  }
+  return null;
+}
+
+class NativeBridgeClient {
+  constructor() {
+    this.port = null;
+    this.pending = new Map();
+    this.reqSeq = 0;
+    this.authenticated = false;
+    this.instanceId = "inst-pending";
+    this.lastError = null;
+    this.connectPromise = null;
+  }
+
+  disconnect(reason) {
+    this.authenticated = false;
+    this.connectPromise = null;
+    if (reason) this.lastError = reason;
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error(reason || "Native host disconnected"));
+    }
+    this.pending.clear();
+    if (this.port) {
+      try {
+        this.port.disconnect();
+      } catch (_) {}
+      this.port = null;
+    }
+  }
+
+  async ensureConnected() {
+    if (this.port && this.authenticated) {
+      return true;
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+    this.connectPromise = (async () => {
+      try {
+        const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
+        this.port = port;
+        this.lastError = null;
+        port.onMessage.addListener((msg) => {
+          const rid = msg && msg.request_id;
+          if (rid && this.pending.has(rid)) {
+            const p = this.pending.get(rid);
+            this.pending.delete(rid);
+            p.resolve(msg);
+          }
+        });
+        port.onDisconnect.addListener(() => {
+          const msg = chrome.runtime.lastError ? chrome.runtime.lastError.message : "Native host closed";
+          this.disconnect(msg);
+        });
+
+        // 1. Negotiate
+        const neg = await this.sendRaw({
+          version: 1,
+          request_id: this.nextId("hello-neg"),
+          idempotency_key: "hello-neg",
+          op: "hello",
+          payload: { stage: "negotiate", supported_versions: [1] }
+        });
+        if (!neg || neg.status !== "ok") {
+          throw new Error((neg && neg.error && neg.error.message) || "hello.negotiate failed");
+        }
+
+        // 2. Enroll
+        const enr = await this.sendRaw({
+          version: 1,
+          request_id: this.nextId("hello-enr"),
+          idempotency_key: "hello-enr",
+          op: "hello",
+          payload: { stage: "enroll", supported_versions: [1] }
+        });
+        if (!enr || enr.status !== "ok" || !enr.data) {
+          throw new Error((enr && enr.error && enr.error.message) || "hello.enroll failed");
+        }
+        const instId = enr.data.registered_instance_id;
+        const secretHex = enr.data.enrollment_secret;
+
+        // 3. Challenge
+        const chal = await this.sendRaw({
+          version: 1,
+          request_id: this.nextId("hello-chal"),
+          idempotency_key: "hello-chal",
+          op: "hello",
+          payload: { stage: "challenge", supported_versions: [1], registered_instance_id: instId }
+        });
+        if (!chal || chal.status !== "ok" || !chal.data) {
+          throw new Error((chal && chal.error && chal.error.message) || "hello.challenge failed");
+        }
+        const origin = `chrome-extension://${chrome.runtime.id}/`;
+        const proof = await computeHelloProofHex(
+          secretHex,
+          1,
+          chal.data.challenge_id,
+          chal.data.challenge,
+          origin,
+          instId
+        );
+
+        // 4. Prove
+        const prv = await this.sendRaw({
+          version: 1,
+          request_id: this.nextId("hello-prv"),
+          idempotency_key: "hello-prv",
+          op: "hello",
+          payload: {
+            stage: "prove",
+            supported_versions: [1],
+            registered_instance_id: instId,
+            challenge_id: chal.data.challenge_id,
+            auth_proof: proof
+          }
+        });
+        if (!prv || prv.status !== "ok") {
+          throw new Error((prv && prv.error && prv.error.message) || "hello.prove failed");
+        }
+
+        this.instanceId = instId;
+        this.authenticated = true;
+        return true;
+      } catch (err) {
+        this.disconnect(err && err.message ? err.message : String(err));
+        return false;
+      } finally {
+        this.connectPromise = null;
+      }
+    })();
+    return this.connectPromise;
+  }
+
+  nextId(prefix) {
+    this.reqSeq += 1;
+    return `${prefix}-${Date.now()}-${this.reqSeq}`;
+  }
+
+  sendRaw(msg) {
+    return new Promise((resolve, reject) => {
+      if (!this.port) {
+        reject(new Error("Native host port unavailable"));
+        return;
+      }
+      const rid = msg.request_id || this.nextId("req");
+      msg.request_id = rid;
+      const timer = setTimeout(() => {
+        if (this.pending.has(rid)) {
+          this.pending.delete(rid);
+          reject(new Error(`Timeout waiting for ${rid}`));
+        }
+      }, 6000);
+      this.pending.set(rid, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+      this.port.postMessage(msg);
+    });
+  }
+
+  async send(msg) {
+    const ok = await this.ensureConnected();
+    if (!ok) {
+      return { status: "error", error: { message: this.lastError || "Native host unreachable" } };
+    }
+    return this.sendRaw(msg);
+  }
+
+  async cancelBrowserDownload(downloadId) {
+    try {
+      await chrome.downloads.cancel(downloadId);
+      await chrome.downloads.erase({ id: downloadId });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async resumeBrowserDownload(downloadId) {
+    try {
+      await chrome.downloads.resume(downloadId);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+const nativeClient = new NativeBridgeClient();
+
+async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_http") {
+  const rid = nativeClient.nextId("task");
+  const ok = await nativeClient.ensureConnected();
+  if (!ok) {
+    return { ok: false, error: nativeClient.lastError || "Native host disconnected" };
+  }
+  const source =
+    kind === "page_url"
+      ? { kind: "page_url", url, page_url: pageUrl || url, platform_media_id: null }
+      : {
+          kind: kind === "hls" ? "hls" : kind === "dash" ? "dash" : "direct_http",
+          url,
+          page_url: pageUrl || url,
+          method: "GET",
+          replayability: "known_replayable",
+          replayability_evidence_ref: "browser_extension_action"
+        };
+  const resp = await nativeClient.send({
+    version: 1,
+    request_id: rid,
+    idempotency_key: `ext-${rid}`,
+    op: "task.add",
+    payload: {
+      source,
+      output: {
+        directory_policy: "category_default",
+        file_name_hint: fileNameHint || "download.bin"
+      },
+      context_ref: null,
+      network_profile_id: "system-default",
+      media_intent: null
+    }
+  });
+  return {
+    ok:
+      resp &&
+      (resp.status === "ok" ||
+        resp.status === "accepted" ||
+        resp.status === "queued" ||
+        resp.status === "committed"),
+    response: resp,
+    error: resp && resp.error ? resp.error.message : null
+  };
+}
 
 export function isReplayableDirectGet(downloadItem, siteRuleRef) {
   if (downloadItem.method && downloadItem.method !== "GET") {
@@ -50,7 +352,6 @@ export async function queryCatCatchBridgeIfConfigured(catCatchExtensionId, tabId
 export async function executeTwoPhaseHandoff(bridgeClient, installationId, profileId, downloadItem, siteRuleRef) {
   const check = isReplayableDirectGet(downloadItem, siteRuleRef);
   if (check.replayable !== "known_replayable" || !check.evidence_ref) {
-    // Unknown replayability or POST/blob stays in browser without probes or cancellation
     return { outcome: "kept_in_browser" };
   }
 
@@ -69,7 +370,7 @@ export async function executeTwoPhaseHandoff(bridgeClient, installationId, profi
         tab_id: downloadItem.tabId || 0,
         frame_id: 0,
         document_id: `doc-${downloadItem.id}`,
-        nav_epoch: tabNavEpoch.get(downloadItem.tabId || 0) || 1
+        nav_epoch: getNavEpoch(downloadItem.tabId || 0)
       },
       source: {
         kind: "direct_http",
@@ -94,7 +395,6 @@ export async function executeTwoPhaseHandoff(bridgeClient, installationId, profi
     return { outcome: "prepare_rejected_keep_browser" };
   }
 
-  // Only cancel browser download after durable HandoffPending ACK
   const cancelConfirmed = await bridgeClient.cancelBrowserDownload(downloadItem.id);
   if (!cancelConfirmed) {
     const abortResp = await bridgeClient.send({
@@ -129,4 +429,165 @@ export async function executeTwoPhaseHandoff(bridgeClient, installationId, profi
   });
 
   return { outcome: "committed_to_desktop", response: commitResp };
+}
+
+function filenameFromUrl(rawUrl, fallbackExt) {
+  try {
+    const u = new URL(rawUrl);
+    const tail = u.pathname.split("/").filter(Boolean).pop();
+    if (tail) return decodeURIComponent(tail);
+  } catch (_) {}
+  return `media.${fallbackExt || "bin"}`;
+}
+
+if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
+  chrome.storage.local.get({ autoInterceptEnabled: true }, (items) => {
+    autoInterceptEnabled = Boolean(items.autoInterceptEnabled);
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.webNavigation) {
+  chrome.webNavigation.onCommitted.addListener((details) => {
+    if (details.frameId === 0) {
+      bumpNavEpoch(details.tabId);
+    }
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    tabNavEpoch.delete(tabId);
+    tabMediaCandidates.delete(tabId);
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.webRequest) {
+  chrome.webRequest.onResponseStarted.addListener(
+    (details) => {
+      if (details.tabId < 0) return;
+      const kind = isMediaResourceUrl(details.url, details.responseHeaders);
+      if (!kind) return;
+      let tabMap = tabMediaCandidates.get(details.tabId);
+      if (!tabMap) {
+        tabMap = new Map();
+        tabMediaCandidates.set(details.tabId, tabMap);
+      }
+      if (tabMap.size >= MAX_CANDIDATES_PER_TAB && !tabMap.has(details.url)) {
+        return;
+      }
+      tabMap.set(details.url, {
+        url: details.url,
+        kind,
+        filename: filenameFromUrl(details.url, kind),
+        navEpoch: getNavEpoch(details.tabId),
+        ts: Date.now()
+      });
+    },
+    { urls: ["http://*/*", "https://*/*"] },
+    ["responseHeaders"]
+  );
+}
+
+if (typeof chrome !== "undefined" && chrome.downloads) {
+  chrome.downloads.onCreated.addListener((item) => {
+    if (!autoInterceptEnabled || !item || !item.url) return;
+    const lowerUrl = item.url.split("?")[0].toLowerCase();
+    const matched = KNOWN_REPLAYABLE_EXTENSIONS.some((ext) => lowerUrl.endsWith(ext));
+    if (!matched) return;
+
+    (async () => {
+      const ok = await nativeClient.ensureConnected();
+      if (!ok) return;
+      try {
+        await chrome.downloads.pause(item.id);
+      } catch (_) {}
+      const res = await executeTwoPhaseHandoff(
+        nativeClient,
+        nativeClient.instanceId,
+        "default",
+        item,
+        "mv3_extension_rule"
+      );
+      if (res.outcome !== "committed_to_desktop") {
+        await nativeClient.resumeBrowserDownload(item.id);
+      }
+    })();
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    if (chrome.contextMenus) {
+      chrome.contextMenus.removeAll(() => {
+        chrome.contextMenus.create({
+          id: "rustcatch-download-target",
+          title: "使用 RustCatch 下载",
+          contexts: ["link", "video", "audio", "page"]
+        });
+      });
+    }
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.contextMenus) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId !== "rustcatch-download-target") return;
+    const targetUrl = info.linkUrl || info.srcUrl || info.pageUrl;
+    if (!targetUrl) return;
+    const kind = info.linkUrl || info.srcUrl ? "direct_http" : "page_url";
+    const nameHint = kind === "page_url" ? "" : filenameFromUrl(targetUrl, "bin");
+    sendDirectTaskToCore(targetUrl, nameHint, (tab && tab.url) || info.pageUrl, kind);
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+    (async () => {
+      if (msg.type === "rustcatch.spa_navigation" && sender.tab) {
+        bumpNavEpoch(sender.tab.id);
+        sendResponse({ ok: true, navEpoch: getNavEpoch(sender.tab.id) });
+        return;
+      }
+      if (msg.type === "rustcatch.download_video") {
+        const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
+        const targetUrl = msg.srcUrl || pageUrl;
+        const kind = msg.srcUrl && !msg.srcUrl.startsWith("blob:") ? "direct_http" : "page_url";
+        const res = await sendDirectTaskToCore(targetUrl, "", pageUrl, kind);
+        sendResponse(res);
+        return;
+      }
+      if (msg.type === "get_tab_state") {
+        const connected = await nativeClient.ensureConnected();
+        const tabId = msg.tabId;
+        const list = tabId != null && tabMediaCandidates.has(tabId)
+          ? Array.from(tabMediaCandidates.get(tabId).values())
+          : [];
+        sendResponse({
+          connected,
+          lastError: nativeClient.lastError,
+          extensionId: chrome.runtime.id,
+          autoInterceptEnabled,
+          candidates: list
+        });
+        return;
+      }
+      if (msg.type === "toggle_intercept") {
+        autoInterceptEnabled = Boolean(msg.enabled);
+        chrome.storage.local.set({ autoInterceptEnabled });
+        sendResponse({ ok: true, autoInterceptEnabled });
+        return;
+      }
+      if (msg.type === "send_candidate") {
+        const res = await sendDirectTaskToCore(msg.url, msg.filename, msg.pageUrl, msg.kind || "direct_http");
+        sendResponse(res);
+        return;
+      }
+      if (msg.type === "send_page_url") {
+        const res = await sendDirectTaskToCore(msg.pageUrl, "", msg.pageUrl, "page_url");
+        sendResponse(res);
+      }
+    })();
+    return true;
+  });
 }

@@ -4,6 +4,10 @@ use std::path::Path;
 
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const AUTOSTART_VALUE_NAME: &str = "RustCatch";
+pub const CHROME_NMH_SUBKEY: &str =
+    r"Software\Google\Chrome\NativeMessagingHosts\com.rustcatch.bridge";
+pub const EDGE_NMH_SUBKEY: &str =
+    r"Software\Microsoft\Edge\NativeMessagingHosts\com.rustcatch.bridge";
 
 /// 构造开机自启命令行（引号包裹可执行路径，可附带 `--start-minimized`）。
 pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> String {
@@ -70,6 +74,7 @@ mod win_reg {
             cb_data: u32,
         ) -> LStatus;
         fn RegDeleteValueW(h_key: HKey, lp_value_name: *const u16) -> LStatus;
+        fn RegDeleteKeyW(h_key: HKey, lp_sub_key: *const u16) -> LStatus;
         fn RegQueryValueExW(
             h_key: HKey,
             lp_value_name: *const u16,
@@ -238,6 +243,64 @@ mod win_reg {
             .unwrap_or(&[]);
         Ok(Some(String::from_utf16_lossy(trimmed)))
     }
+
+    pub fn set_native_host_registry_at(
+        subkey: &str,
+        manifest_path: Option<&Path>,
+    ) -> Result<bool, String> {
+        let subkey_w = to_wide_nul(subkey);
+        let default_name_w = to_wide_nul("");
+        if let Some(path) = manifest_path {
+            let mut hkey: HKey = ptr::null_mut();
+            let status = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    subkey_w.as_ptr(),
+                    0,
+                    ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    ptr::null(),
+                    &mut hkey,
+                    ptr::null_mut(),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!("RegCreateKeyExW 失败 (code={})", status));
+            }
+            let val_str = path.to_string_lossy();
+            let data_w = to_wide_nul(&val_str);
+            let byte_len = (data_w.len() * std::mem::size_of::<u16>()) as u32;
+            let set_status = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    default_name_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data_w.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if set_status != ERROR_SUCCESS {
+                return Err(format!("RegSetValueExW 失败 (code={})", set_status));
+            }
+            Ok(true)
+        } else {
+            let status = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr()) };
+            if status == ERROR_FILE_NOT_FOUND || status == ERROR_SUCCESS {
+                Ok(false)
+            } else {
+                Err(format!("RegDeleteKeyW 失败 (code={})", status))
+            }
+        }
+    }
+
+    pub fn query_native_host_registry_at(subkey: &str) -> Result<Option<String>, String> {
+        query_registry_autostart_at(subkey, "")
+    }
 }
 
 #[cfg(not(windows))]
@@ -259,9 +322,23 @@ mod win_reg {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    pub fn set_native_host_registry_at(
+        _subkey: &str,
+        manifest_path: Option<&Path>,
+    ) -> Result<bool, String> {
+        Ok(manifest_path.is_some())
+    }
+
+    pub fn query_native_host_registry_at(_subkey: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
-pub use win_reg::{query_registry_autostart_at, set_registry_autostart_at};
+pub use win_reg::{
+    query_native_host_registry_at, query_registry_autostart_at, set_native_host_registry_at,
+    set_registry_autostart_at,
+};
 
 /// 将 RustCatch 开机自启配置写入或移除 `HKCU\...\Run`。
 pub fn apply_windows_autostart(enabled: bool) -> Result<bool, String> {

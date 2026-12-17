@@ -389,10 +389,24 @@ pub struct DoctorArgs {
 
 #[derive(Debug, Args)]
 pub struct RegisterHostArgs {
-    #[arg(long, default_value = "rustcatch-nmhost.exe")]
-    pub exe: String,
+    /// Path to rustcatch-nmhost binary (defaults to sibling rustcatch-nmhost executable)
+    #[arg(long)]
+    pub exe: Option<String>,
+    /// Chrome/Edge extension ID allowed to connect via Native Messaging
     #[arg(long, default_value = "rustcatchdevid000000000000000000")]
     pub extension_id: String,
+    /// Write com.rustcatch.bridge.json manifest file to this path
+    #[arg(long)]
+    pub manifest_out: Option<PathBuf>,
+    /// Target browser registry hives when installing/uninstalling
+    #[arg(long, default_value = "all", value_parser = ["all", "chrome", "edge"])]
+    pub browser: String,
+    /// Write manifest and register HKCU NativeMessagingHosts entry for Chrome/Edge
+    #[arg(long)]
+    pub install: bool,
+    /// Remove HKCU NativeMessagingHosts registration and manifest file
+    #[arg(long)]
+    pub uninstall: bool,
 }
 
 /// Exposes the complete `clap::Command` tree for documentation drift verification tests.
@@ -430,18 +444,7 @@ pub fn run_cli_from_args(args: &[String]) -> (i32, String) {
     let log_dir = cli.log_dir.clone().unwrap_or_else(default_log_directory);
 
     if let Commands::RegisterHost(ref host_args) = cli.command {
-        let manifest = generate_native_host_manifest(
-            &host_args.exe,
-            &[host_args.extension_id.clone()],
-        );
-        let out = if cli.quiet {
-            String::new()
-        } else if cli.json {
-            serde_json::to_string(&manifest).unwrap_or_default()
-        } else {
-            serde_json::to_string_pretty(&manifest).unwrap_or_default()
-        };
-        return (0, out);
+        return handle_register_host(host_args, &data_dir, cli.quiet, cli.json);
     }
 
     let (code, val) = dispatch_command(&cli, &data_dir, &log_dir);
@@ -453,6 +456,149 @@ pub fn run_cli_from_args(args: &[String]) -> (i32, String) {
         serde_json::to_string_pretty(&val).unwrap_or_default()
     };
     (code, rendered)
+}
+
+fn resolve_default_nmhost_exe() -> String {
+    let bin_name = if cfg!(windows) {
+        "rustcatch-nmhost.exe"
+    } else {
+        "rustcatch-nmhost"
+    };
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return sibling.to_string_lossy().to_string();
+        }
+    }
+    bin_name.to_string()
+}
+
+fn handle_register_host(
+    host_args: &RegisterHostArgs,
+    data_dir: &Path,
+    quiet: bool,
+    json: bool,
+) -> (i32, String) {
+    use mdm_app::autostart::{
+        CHROME_NMH_SUBKEY, EDGE_NMH_SUBKEY, set_native_host_registry_at,
+    };
+
+    let manifest_path = host_args
+        .manifest_out
+        .clone()
+        .unwrap_or_else(|| data_dir.join("com.rustcatch.bridge.json"));
+
+    let targets: Vec<(&str, &str)> = match host_args.browser.as_str() {
+        "chrome" => vec![("chrome", CHROME_NMH_SUBKEY)],
+        "edge" => vec![("edge", EDGE_NMH_SUBKEY)],
+        _ => vec![("chrome", CHROME_NMH_SUBKEY), ("edge", EDGE_NMH_SUBKEY)],
+    };
+
+    if host_args.uninstall {
+        let mut results = serde_json::Map::new();
+        for (name, subkey) in targets {
+            if let Err(err) = set_native_host_registry_at(subkey, None) {
+                let err_val = serde_json::json!({
+                    "ok": false,
+                    "exit_code": 10,
+                    "error": { "code": "InternalError", "message": err }
+                });
+                return (10, serde_json::to_string(&err_val).unwrap_or_default());
+            }
+            results.insert(name.to_string(), serde_json::Value::String("removed".to_string()));
+        }
+        let removed_file = if manifest_path.exists() {
+            std::fs::remove_file(&manifest_path).is_ok()
+        } else {
+            false
+        };
+        let payload = serde_json::json!({
+            "ok": true,
+            "action": "uninstall",
+            "manifest_path": manifest_path,
+            "manifest_removed": removed_file,
+            "browsers": results,
+        });
+        let rendered = if quiet {
+            String::new()
+        } else if json {
+            serde_json::to_string(&payload).unwrap_or_default()
+        } else {
+            serde_json::to_string_pretty(&payload).unwrap_or_default()
+        };
+        return (0, rendered);
+    }
+
+    let exe_path = host_args
+        .exe
+        .clone()
+        .unwrap_or_else(resolve_default_nmhost_exe);
+    let manifest = generate_native_host_manifest(&exe_path, &[host_args.extension_id.clone()]);
+
+    if host_args.manifest_out.is_some() || host_args.install {
+        if let Some(parent) = manifest_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            let err_val = serde_json::json!({
+                "ok": false,
+                "exit_code": 10,
+                "error": { "code": "InternalError", "message": err.to_string() }
+            });
+            return (10, serde_json::to_string(&err_val).unwrap_or_default());
+        }
+        let pretty = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+        if let Err(err) = std::fs::write(&manifest_path, pretty) {
+            let err_val = serde_json::json!({
+                "ok": false,
+                "exit_code": 10,
+                "error": { "code": "InternalError", "message": err.to_string() }
+            });
+            return (10, serde_json::to_string(&err_val).unwrap_or_default());
+        }
+    }
+
+    let payload = if host_args.install {
+        let abs_manifest = std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
+        let mut results = serde_json::Map::new();
+        for (name, subkey) in targets {
+            if let Err(err) = set_native_host_registry_at(subkey, Some(&abs_manifest)) {
+                let err_val = serde_json::json!({
+                    "ok": false,
+                    "exit_code": 10,
+                    "error": { "code": "InternalError", "message": err }
+                });
+                return (10, serde_json::to_string(&err_val).unwrap_or_default());
+            }
+            results.insert(name.to_string(), serde_json::Value::String("installed".to_string()));
+        }
+        serde_json::json!({
+            "ok": true,
+            "action": "install",
+            "manifest_path": abs_manifest,
+            "browsers": results,
+            "manifest": manifest,
+        })
+    } else if host_args.manifest_out.is_some() {
+        serde_json::json!({
+            "ok": true,
+            "action": "write_manifest",
+            "manifest_path": manifest_path,
+            "manifest": manifest,
+        })
+    } else {
+        manifest
+    };
+
+    let rendered = if quiet {
+        String::new()
+    } else if json {
+        serde_json::to_string(&payload).unwrap_or_default()
+    } else {
+        serde_json::to_string_pretty(&payload).unwrap_or_default()
+    };
+    (0, rendered)
 }
 
 fn format_ipc_response(resp: IpcResponse) -> (i32, serde_json::Value) {

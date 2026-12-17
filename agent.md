@@ -109,7 +109,7 @@
 
 ### 11. `doctor` & `register-host` —— 诊断与浏览器宿主注册
 - `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
-- `register-host [--exe <path>] [--extension-id <id>]`：输出 Chrome/Edge Native Messaging 清单 JSON（无需核心服务运行即可执行）。
+- `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge>] [--install | --uninstall]`：输出或安装 Chrome/Edge Native Messaging 清单及 Windows `HKCU` 注册表项（无需核心服务运行即可执行）。
 
 ---
 
