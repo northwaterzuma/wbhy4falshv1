@@ -1048,7 +1048,9 @@ where
 
     let mut total_written = resume_offset;
     let started_at = Instant::now();
-    let mut last_emit = Instant::now();
+    let mut last_emit = started_at
+        .checked_sub(Duration::from_millis(200))
+        .unwrap_or(started_at);
     let mut read_buf = vec![0u8; FTP_IO_BUF_BYTES];
 
     loop {

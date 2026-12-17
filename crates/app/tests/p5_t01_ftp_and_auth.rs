@@ -334,7 +334,7 @@ fn ftp_full_download_redacts_password_and_matches_sha256() {
 
 #[test]
 fn ftp_rest_resume_with_matching_mdtm_and_stale_part_reset_on_changed_mdtm() {
-    let payload_v1: Vec<u8> = (0..24_576).map(|i| ((i * 17) % 253) as u8).collect();
+    let payload_v1: Vec<u8> = (0..98_304).map(|i| ((i * 17) % 253) as u8).collect();
     let state = Arc::new(Mutex::new(MockFtpState {
         payload: payload_v1.clone(),
         mdtm: "20261217010203".to_string(),
@@ -342,7 +342,7 @@ fn ftp_rest_resume_with_matching_mdtm_and_stale_part_reset_on_changed_mdtm() {
         expected_pass: "resumeKey".to_string(),
         commands_seen: Vec::new(),
         rest_offsets_seen: Vec::new(),
-        throttle_chunk_ms: 8,
+        throttle_chunk_ms: 20,
         reject_auth_tls: false,
     }));
     let port = spawn_mock_ftp_server(Arc::clone(&state));
@@ -360,7 +360,7 @@ fn ftp_rest_resume_with_matching_mdtm_and_stale_part_reset_on_changed_mdtm() {
             SharedRateLimiter::new(0),
             cancel_flag,
             move |p| {
-                if p.bytes_received >= 4096 {
+                if p.bytes_received >= 4096 && p.active_segments > 0 {
                     cf_prog.store(true, Ordering::Release);
                 }
             },
@@ -393,7 +393,7 @@ fn ftp_rest_resume_with_matching_mdtm_and_stale_part_reset_on_changed_mdtm() {
     );
 
     // Phase C: pause again to create stale .part, then change MDTM & payload => stale .part must reset to 0.
-    state.lock().unwrap().throttle_chunk_ms = 8;
+    state.lock().unwrap().throttle_chunk_ms = 20;
     let cancel_flag2 = Arc::new(AtomicBool::new(false));
     let cf2 = Arc::clone(&cancel_flag2);
     let cfg3 = FtpTransferConfig::new("task-stale-2", url.clone(), out_dir.clone(), "archive2.bin");
@@ -403,7 +403,7 @@ fn ftp_rest_resume_with_matching_mdtm_and_stale_part_reset_on_changed_mdtm() {
             SharedRateLimiter::new(0),
             cancel_flag2,
             move |p| {
-                if p.bytes_received >= 4096 {
+                if p.bytes_received >= 4096 && p.active_segments > 0 {
                     cf2.store(true, Ordering::Release);
                 }
             },
