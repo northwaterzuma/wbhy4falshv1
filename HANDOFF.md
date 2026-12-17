@@ -326,3 +326,11 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 v0.3 Phase C 交接文档：[docs/handoff/HANDOFF_V03_PHASE_C.md](docs/handoff/HANDOFF_V03_PHASE_C.md)。
 - 下一动作：v0.3 A/B/C 三阶段均已交付验收，待用户决定是否合并 `rustcatch/v0.3-roadmap` 至 `main` 并发布 `v0.3.0`。
 
+## v0.3.0 正式合并与 Release 发布（2026-12-17）
+
+- 分支与标签：`rustcatch/v0.3-roadmap` 已快进合并至 `main`（`c0c28a85628eff979ad203d239cac75f80953773`），并已发布正式版 [`v0.3.0`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.3.0)。
+- CI 与 Release 实测：`main` Run `49991878448` 4/4 `success`（Win/macOS/Ubuntu 均 **101 passed / 0 failed**，0 warnings）；Release Run `49993120779` 成功发布 `rustcatch-win64-portable.zip`（`213,032,891 B`，SHA-256 `f752b268...37ba5e7`）。
+- 本机解包实测：`COMPONENT_LOCK.json` 为 `resolved_verified`（`ytdlp-2026.12.12-deno-v2.9.9-ffmpeg-n9.1`），`doctor --verify-components` 校验通过，`category_rules.compressed` 与 `network test --mode direct` 正常，`rustcatch.exe --start-minimized` 空闲内存 **`112.16 MB`**、`CLEAN_EXIT_CODE=0`。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V030_RELEASE.md](docs/handoff/HANDOFF_V030_RELEASE.md)。
+- 下一动作：新建分支 `rustcatch/p5-full-parity` 按既定优先级推进 **P5-T03 → P5-T02 → P5-T01 → P5-T04**。
+
