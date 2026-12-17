@@ -252,11 +252,12 @@ fn nmhost_forwards_committed_handoff_and_task_add_to_real_core_ipc() {
     loop {
         let resp = ControlIpcClient::send_request(
             &data_dir,
-            "task.get",
+            "task.show",
             json!({ "task_id": core_task_id }),
             2000,
         )
         .unwrap();
+        assert!(resp.ok, "task.show failed: {:?}", resp.error);
         let st = resp.data.as_ref().unwrap()["snapshot"]["state"]
             .as_str()
             .unwrap()
