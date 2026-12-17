@@ -47,7 +47,7 @@ async function computeHelloProofHex(secretHex, protocolVersion, challengeId, non
     false,
     ["sign"]
   );
-  const msg = `${protocolVersion}|${challengeId}|${nonce}|${callerOrigin}|${instanceId}`;
+  const msg = `rustcatch-hello-v${protocolVersion}:${challengeId}:${nonce}:${callerOrigin}:${instanceId}`;
   const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(msg));
   return bytesToHex(new Uint8Array(sig));
 }
