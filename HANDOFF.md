@@ -334,3 +334,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整发布交接文档：[docs/handoff/HANDOFF_V030_RELEASE.md](docs/handoff/HANDOFF_V030_RELEASE.md)。
 - 下一动作：新建分支 `rustcatch/p5-full-parity` 按既定优先级推进 **P5-T03 → P5-T02 → P5-T01 → P5-T04**。
 
+## P5-T03：远程 ZIP/ZIP64 Range 预览、单文件提取与完成后动作（2026-12-17）
+
+- 提交：`0a4464d`（远程 ZIP/ZIP64 预览提取 + 完成后动作 UI/CLI/IPC + 测试）、`971cb0c`（`HEAD Accept-Ranges: none` 前置熔断），分支 `rustcatch/p5-full-parity`。
+- 本轮改动：在 `zip_preview.rs` 补全 ZIP64 EOCD/Locator、HEAD/200 防整包下载熔断及单文件 Range 提取（`flate2` Deflate + `crc32fast` CRC-32 + 原子重命名）；在 `scheduler.rs`/`store.rs`/`ui.rs`/`app.rs` 接入完成后动作持久化和顶栏可取消 `>=30s` 关机倒计时；新增 `zip preview/extract`、`completion get/set/cancel-shutdown` 与 4 项端到端测试。
+- CI 实测（Run `49995496605`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **105 passed / 0 failed**（36 个测试二进制，0 warnings）。
+- Windows `.exe` 真机实测：`run_p5_t03_exe_e2e.py` 6/6 全过——`532,889 B` 归档仅拉 `65,557 B` 预览目录，提取 `docs/readme.txt` 后服务端累计仅发送 `131,478 B` 且 `sha256_match=True`；`rustcatch.exe --start-minimized` 内存 **`115.36 MB`**、`ui open-dialog zip` 正常、`CLEAN_EXIT_CODE=0`。
+- 完整 P5-T03 交接文档：[docs/handoff/HANDOFF_P5_T03.md](docs/handoff/HANDOFF_P5_T03.md)。
+- 下一动作：交回规划并启动 **P5-T02**（站点抓取 Site Grabber 四步向导与引擎 + 周期同步）。
+
