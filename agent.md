@@ -78,8 +78,8 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`）。
-- `config set <key> <value>`：修改并立即持久化配置。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`, `use_system_cjk_font`）。
+- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统完整生僻字字体回退）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
 - `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。

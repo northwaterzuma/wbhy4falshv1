@@ -12,6 +12,12 @@ impl eframe::App for RustCatchDesktopApp {
         if self.drain_ipc_requests() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        let desired_cjk =
+            self.use_system_cjk_font || crate::fonts::env_requests_system_cjk_font();
+        if desired_cjk != self.fonts_applied_system_cjk {
+            crate::fonts::install_chinese_font_with_option(ctx, desired_cjk);
+            self.fonts_applied_system_cjk = desired_cjk;
+        }
         let mut action: Option<AppAction> = None;
 
         egui::TopBottomPanel::top("idm_menu_and_toolbar").show(ctx, |ui| {
@@ -491,11 +497,12 @@ impl RustCatchDesktopApp {
             }
             UiDialog::Options => {
                 let mut dir_input = self.options_dir_input.clone();
-                let mut max_conn = self.default_max_connections.clamp(1, 16) as u32;
+                let mut max_conn = self.options_max_connections.clamp(1, 16) as u32;
                 let mut rate_kbs = self.options_rate_limit_kbs.clone();
-                let mut net_mode = self.network_mode.clone();
+                let mut net_mode = self.options_network_mode.clone();
                 let mut proxy_input = self.options_proxy_input.clone();
-                let mut close_to_tray = self.close_to_tray;
+                let mut close_to_tray = self.options_close_to_tray;
+                let mut use_system_cjk = self.options_use_system_cjk_font;
                 let dialogue_dir = self.log_store.site_dialogue_dir();
                 let mut save = false;
                 let mut cancel = false;
@@ -503,13 +510,13 @@ impl RustCatchDesktopApp {
                 egui::Window::new("选项 (Options)")
                     .open(&mut keep_open)
                     .resizable(false)
-                    .default_width(520.0)
+                    .default_width(540.0)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("默认保存目录");
                             ui.add(
                                 egui::TextEdit::singleline(&mut dir_input)
-                                    .desired_width(340.0),
+                                    .desired_width(360.0),
                             );
                         });
                         ui.horizontal(|ui| {
@@ -528,17 +535,21 @@ impl RustCatchDesktopApp {
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut net_mode, "system".to_string(), "system (系统代理)");
                                 ui.selectable_value(&mut net_mode, "direct".to_string(), "direct (直连)");
-                                ui.selectable_value(&mut net_mode, "proxy".to_string(), "proxy (自定义代理)");
+                                ui.selectable_value(&mut net_mode, "manual".to_string(), "manual (自定义代理)");
                             });
                         ui.horizontal(|ui| {
                             ui.label("自定义代理地址");
                             ui.add(
                                 egui::TextEdit::singleline(&mut proxy_input)
-                                    .desired_width(310.0)
+                                    .desired_width(330.0)
                                     .hint_text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"),
                             );
                         });
                         ui.checkbox(&mut close_to_tray, "关闭窗口时最小化到托盘");
+                        ui.checkbox(
+                            &mut use_system_cjk,
+                            "启用系统完整中文字体回退（支持生僻汉字，开启后多占约 57 MB 内存）",
+                        );
                         ui.separator();
                         ui.label(format!("网站对话日志目录: {}", dialogue_dir.display()));
                         ui.separator();
@@ -553,11 +564,12 @@ impl RustCatchDesktopApp {
                     });
 
                 self.options_dir_input = dir_input;
+                self.options_max_connections = (max_conn as u8).clamp(1, 16);
                 self.options_rate_limit_kbs = rate_kbs;
+                self.options_network_mode = net_mode;
                 self.options_proxy_input = proxy_input;
-                self.default_max_connections = (max_conn as u8).clamp(1, 16);
-                self.network_mode = net_mode;
-                self.close_to_tray = close_to_tray;
+                self.options_close_to_tray = close_to_tray;
+                self.options_use_system_cjk_font = use_system_cjk;
 
                 if save {
                     let parsed_kbs = self
@@ -567,12 +579,21 @@ impl RustCatchDesktopApp {
                         .unwrap_or(0);
                     let bps = parsed_kbs.saturating_mul(1024);
                     let dir = Some(self.options_dir_input.clone());
-                    let max_c = self.default_max_connections;
-                    let mode = self.network_mode.clone();
+                    let max_c = self.options_max_connections;
+                    let mode = self.options_network_mode.clone();
                     let proxy = Some(self.options_proxy_input.clone());
-                    self.apply_options(dir, max_c, bps, mode, proxy, close_to_tray);
+                    self.apply_options(
+                        dir,
+                        max_c,
+                        bps,
+                        mode,
+                        proxy,
+                        close_to_tray,
+                        use_system_cjk,
+                    );
                     keep_open = false;
                 } else if cancel {
+                    self.sync_options_draft();
                     keep_open = false;
                 }
             }

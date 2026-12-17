@@ -165,6 +165,12 @@ pub struct RustCatchDesktopApp {
     pub options_dir_input: String,
     pub options_rate_limit_kbs: String,
     pub options_proxy_input: String,
+    pub use_system_cjk_font: bool,
+    pub fonts_applied_system_cjk: bool,
+    pub options_use_system_cjk_font: bool,
+    pub options_max_connections: u8,
+    pub options_network_mode: String,
+    pub options_close_to_tray: bool,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -210,6 +216,12 @@ impl Default for RustCatchDesktopApp {
             options_dir_input: default_download_directory(),
             options_rate_limit_kbs: "0".to_string(),
             options_proxy_input: String::new(),
+            use_system_cjk_font: false,
+            fonts_applied_system_cjk: false,
+            options_use_system_cjk_font: false,
+            options_max_connections: 8,
+            options_network_mode: "system".to_string(),
+            options_close_to_tray: true,
         }
     }
 }
@@ -347,6 +359,12 @@ impl RustCatchDesktopApp {
             options_dir_input: default_download_directory(),
             options_rate_limit_kbs: "0".to_string(),
             options_proxy_input: String::new(),
+            use_system_cjk_font: false,
+            fonts_applied_system_cjk: false,
+            options_use_system_cjk_font: false,
+            options_max_connections: 8,
+            options_network_mode: "system".to_string(),
+            options_close_to_tray: true,
         };
 
         match state_store.load() {
@@ -365,6 +383,7 @@ impl RustCatchDesktopApp {
                 app.network_mode = persisted.network_mode.clone();
                 app.proxy_url = persisted.proxy_url.clone();
                 app.default_download_dir = persisted.default_download_dir.clone();
+                app.use_system_cjk_font = persisted.use_system_cjk_font;
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -415,6 +434,7 @@ impl RustCatchDesktopApp {
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
             default_download_dir: self.default_download_dir.clone(),
+            use_system_cjk_font: self.use_system_cjk_font,
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -994,6 +1014,14 @@ impl RustCatchDesktopApp {
         let kbps = self.worker.global_rate_limit() / 1024;
         self.options_rate_limit_kbs = kbps.to_string();
         self.options_proxy_input = self.proxy_url.clone().unwrap_or_default();
+        self.options_use_system_cjk_font = self.use_system_cjk_font;
+        self.options_max_connections = self.default_max_connections.clamp(1, 16);
+        self.options_network_mode = if self.network_mode == "proxy" {
+            "manual".to_string()
+        } else {
+            self.network_mode.clone()
+        };
+        self.options_close_to_tray = self.close_to_tray;
     }
 
     pub fn apply_options(
@@ -1004,6 +1032,7 @@ impl RustCatchDesktopApp {
         network_mode: String,
         proxy_url: Option<String>,
         close_to_tray: bool,
+        use_system_cjk_font: bool,
     ) {
         self.default_download_dir = default_download_dir.and_then(|d| {
             let trimmed = d.trim().to_string();
@@ -1016,7 +1045,8 @@ impl RustCatchDesktopApp {
         self.default_max_connections = default_max_connections.clamp(1, 16);
         self.worker.set_global_rate_limit(global_rate_limit_bps);
         self.network_mode = match network_mode.trim() {
-            "direct" | "proxy" | "system" => network_mode.trim().to_string(),
+            "direct" | "manual" | "system" => network_mode.trim().to_string(),
+            "proxy" => "manual".to_string(),
             _ => "system".to_string(),
         };
         self.proxy_url = proxy_url.and_then(|p| {
@@ -1028,17 +1058,19 @@ impl RustCatchDesktopApp {
             }
         });
         self.close_to_tray = close_to_tray;
+        self.use_system_cjk_font = use_system_cjk_font;
         self.sync_options_draft();
         self.persist_state();
         self.status_message = format!(
-            "设置已保存：连接数={}, 全局限速={}, 模式={}",
+            "设置已保存：连接数={}, 全局限速={}, 模式={}, 生僻字回退={}",
             self.default_max_connections,
             if global_rate_limit_bps == 0 {
                 "不限".to_string()
             } else {
                 crate::theme::format_speed(global_rate_limit_bps)
             },
-            self.network_mode
+            self.network_mode,
+            if self.use_system_cjk_font { "开" } else { "关" }
         );
     }
 

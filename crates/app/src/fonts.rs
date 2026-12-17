@@ -74,11 +74,21 @@ pub fn build_font_definitions(load_system_fallback: bool) -> FontDefinitions {
     fonts
 }
 
+/// 是否通过环境变量 `RUSTCATCH_SYSTEM_CJK_FONT=1` 请求启用系统完整中文字体回退。
+pub fn env_requests_system_cjk_font() -> bool {
+    std::env::var("RUSTCATCH_SYSTEM_CJK_FONT")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false)
+}
+
+/// 按显式开关或环境变量安装 IDM 浅色界面字体配置（Proportional 中文优先 + Monospace 等宽数字对齐）。
+pub fn install_chinese_font_with_option(ctx: &eframe::egui::Context, enabled: bool) {
+    let load_system = enabled || env_requests_system_cjk_font();
+    ctx.set_fonts(build_font_definitions(load_system));
+}
+
 /// 安装 IDM 浅色界面字体配置（Proportional 中文优先 + Monospace 等宽数字对齐）。
 /// 默认仅使用内嵌轻量字集，设置 `RUSTCATCH_SYSTEM_CJK_FONT=1` 可启用系统生僻字回退。
 pub fn install_chinese_font(ctx: &eframe::egui::Context) {
-    let load_system = std::env::var("RUSTCATCH_SYSTEM_CJK_FONT")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(false);
-    ctx.set_fonts(build_font_definitions(load_system));
+    install_chinese_font_with_option(ctx, false);
 }

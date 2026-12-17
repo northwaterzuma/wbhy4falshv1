@@ -62,9 +62,12 @@ fn main() -> eframe::Result<()> {
         "RustCatch",
         native_options,
         Box::new(move |cc| {
-            mdm_app::fonts::install_chinese_font(&cc.egui_ctx);
-            mdm_app::theme::apply_idm_light_theme(&cc.egui_ctx);
             let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
+            let effective_cjk =
+                app.use_system_cjk_font || mdm_app::fonts::env_requests_system_cjk_font();
+            mdm_app::fonts::install_chinese_font_with_option(&cc.egui_ctx, effective_cjk);
+            app.fonts_applied_system_cjk = effective_cjk;
+            mdm_app::theme::apply_idm_light_theme(&cc.egui_ctx);
             let wake_ctx = cc.egui_ctx.clone();
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 wake_ctx.request_repaint();

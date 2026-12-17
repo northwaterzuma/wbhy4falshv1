@@ -817,6 +817,7 @@ impl RustCatchDesktopApp {
             "network_mode": self.network_mode,
             "proxy_url": self.proxy_url,
             "global_rate_limit_bps": self.worker.global_rate_limit(),
+            "use_system_cjk_font": self.use_system_cjk_font,
         });
         if let Some(key) = args.get("key").and_then(|v| v.as_str()) {
             let Some(val) = full.get(key) else {
@@ -878,6 +879,12 @@ impl RustCatchDesktopApp {
                     Some(raw_val.trim().to_string())
                 };
             }
+            "use_system_cjk_font" => match raw_val.parse::<bool>() {
+                Ok(b) => self.use_system_cjk_font = b,
+                Err(_) => {
+                    return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
+            },
             _ => {
                 return IpcResponse::err(
                     2,

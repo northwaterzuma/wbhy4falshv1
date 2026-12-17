@@ -191,6 +191,7 @@ fn options_changes_persist_and_reload_cleanly() {
 
     {
         let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
+        assert!(!app.use_system_cjk_font);
         app.apply_options(
             Some(custom_out_str.clone()),
             12,
@@ -198,6 +199,7 @@ fn options_changes_persist_and_reload_cleanly() {
             "proxy".to_string(),
             Some("http://127.0.0.1:7890".to_string()),
             false,
+            true,
         );
     }
 
@@ -208,12 +210,13 @@ fn options_changes_persist_and_reload_cleanly() {
     );
     assert_eq!(reloaded.default_max_connections, 12);
     assert_eq!(reloaded.worker.global_rate_limit(), 2_097_152);
-    assert_eq!(reloaded.network_mode, "proxy");
+    assert_eq!(reloaded.network_mode, "manual");
     assert_eq!(
         reloaded.proxy_url.as_deref(),
         Some("http://127.0.0.1:7890")
     );
     assert!(!reloaded.close_to_tray);
+    assert!(reloaded.use_system_cjk_font);
 
     let _ = std::fs::remove_dir_all(&root);
 }

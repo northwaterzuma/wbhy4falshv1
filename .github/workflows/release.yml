@@ -26,8 +26,10 @@ jobs:
         run: |
           cargo build --release --workspace --target x86_64-pc-windows-msvc
 
-      - name: Resolve and Verify Media Components
+      - name: Resolve and Verify Media Components (Pinned Versions + Required SHA-256)
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           $workspace = $env:GITHUB_WORKSPACE
@@ -37,30 +39,53 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $components 'deno') | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $components 'ffmpeg') | Out-Null
           $headers = @{ 'User-Agent' = 'rustcatch-release' }
-
-          $ytdlpRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest'
-          $ytdlpVersion = $ytdlpRelease.tag_name
-          $ytdlpAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'yt-dlp.exe' } | Select-Object -First 1
-          if (-not $ytdlpAsset) { throw 'yt-dlp.exe asset not found in official release' }
-          $ytdlpPath = Join-Path $components 'yt-dlp/yt-dlp.exe'
-          Invoke-WebRequest -Headers $headers -Uri $ytdlpAsset.browser_download_url -OutFile $ytdlpPath
-          $ytdlpSha = (Get-FileHash -Algorithm SHA256 $ytdlpPath).Hash.ToLowerInvariant()
-          $sumsAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'SHA2-256SUMS' } | Select-Object -First 1
-          if ($sumsAsset) {
-            $sums = (Invoke-WebRequest -Headers $headers -Uri $sumsAsset.browser_download_url).Content
-            $line = $sums -split "`n" | Where-Object { $_ -match '(?i)^\s*([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$' } | Select-Object -First 1
-            if ($line) {
-              $expected = ($line.Trim() -split '\s+')[0].ToLowerInvariant()
-              if ($expected -ne $ytdlpSha) { throw "yt-dlp.exe SHA-256 mismatch: expected $expected got $ytdlpSha" }
-            }
+          if ($env:GITHUB_TOKEN) {
+            $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)"
           }
 
-          $denoRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/denoland/deno/releases/latest'
-          $denoVersion = $denoRelease.tag_name
-          $denoAsset = $denoRelease.assets | Where-Object { $_.name -eq 'deno-x86_64-pc-windows-msvc.zip' } | Select-Object -First 1
-          if (-not $denoAsset) { throw 'deno Windows zip asset not found in official release' }
+          function Assert-FileSha256($filePath, $expectedHash, $label) {
+            $actual = (Get-FileHash -Algorithm SHA256 $filePath).Hash.ToLowerInvariant()
+            $exp = $expectedHash.ToLowerInvariant()
+            if ($actual -ne $exp) {
+              throw "$label SHA-256 mismatch: expected $exp got $actual"
+            }
+            return $actual
+          }
+
+          # 1. yt-dlp (pinned 2026.12.12 + mandatory SHA2-256SUMS verification)
+          $ytdlpTag = '2026.12.12'
+          $ytdlpRelease = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/yt-dlp/yt-dlp/releases/tags/$ytdlpTag"
+          $ytdlpAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'yt-dlp.exe' } | Select-Object -First 1
+          $ytdlpSumsAsset = $ytdlpRelease.assets | Where-Object { $_.name -eq 'SHA2-256SUMS' } | Select-Object -First 1
+          if (-not $ytdlpAsset -or -not $ytdlpSumsAsset) {
+            throw "yt-dlp.exe or SHA2-256SUMS missing in pinned release $ytdlpTag"
+          }
+          $ytdlpPath = Join-Path $components 'yt-dlp/yt-dlp.exe'
+          Invoke-WebRequest -Headers $headers -Uri $ytdlpAsset.browser_download_url -OutFile $ytdlpPath
+          $ytdlpSumsText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $ytdlpSumsAsset.browser_download_url).Content)
+          $ytdlpSumLine = $ytdlpSumsText -split "`n" | Where-Object { $_ -match '(?i)^\s*([0-9a-f]{64})\s+\*?yt-dlp\.exe\s*$' } | Select-Object -First 1
+          if (-not $ytdlpSumLine) {
+            throw "No SHA-256 entry for yt-dlp.exe in SHA2-256SUMS"
+          }
+          $ytdlpExpected = ($ytdlpSumLine.Trim() -split '\s+')[0]
+          $ytdlpSha = Assert-FileSha256 $ytdlpPath $ytdlpExpected "yt-dlp.exe ($ytdlpTag)"
+
+          # 2. Deno (pinned v2.9.9 + mandatory .sha256sum zip verification)
+          $denoTag = 'v2.9.9'
+          $denoRelease = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/denoland/deno/releases/tags/$denoTag"
+          $denoAssetName = 'deno-x86_64-pc-windows-msvc.zip'
+          $denoAsset = $denoRelease.assets | Where-Object { $_.name -eq $denoAssetName } | Select-Object -First 1
+          $denoSumAsset = $denoRelease.assets | Where-Object { $_.name -eq "$denoAssetName.sha256sum" } | Select-Object -First 1
+          if (-not $denoAsset -or -not $denoSumAsset) {
+            throw "deno archive or sha256sum missing in pinned release $denoTag"
+          }
           $denoZip = Join-Path $dist 'deno.zip'
           Invoke-WebRequest -Headers $headers -Uri $denoAsset.browser_download_url -OutFile $denoZip
+          $denoSumText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $denoSumAsset.browser_download_url).Content)
+          if ($denoSumText -notmatch '(?i)([0-9a-f]{64})') {
+            throw "Unable to parse deno sha256sum content: $denoSumText"
+          }
+          $null = Assert-FileSha256 $denoZip $Matches[1] "$denoAssetName ($denoTag)"
           $denoTmp = Join-Path $dist 'deno-unpack'
           Expand-Archive -Path $denoZip -DestinationPath $denoTmp -Force
           $denoExe = Get-ChildItem -Path $denoTmp -Recurse -Filter 'deno.exe' | Select-Object -First 1
@@ -69,11 +94,37 @@ jobs:
           Copy-Item $denoExe.FullName $denoPath -Force
           $denoSha = (Get-FileHash -Algorithm SHA256 $denoPath).Hash.ToLowerInvariant()
 
-          $ffmpegRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest'
-          $ffmpegAsset = $ffmpegRelease.assets | Where-Object { $_.name -eq 'ffmpeg-n9.0-latest-win64-gpl-9.0.zip' } | Select-Object -First 1
-          if (-not $ffmpegAsset) { throw 'ffmpeg n9.0 win64 gpl asset not found' }
+          # 3. FFmpeg / ffprobe (prefer pinned autobuild-2026-12-16-13-58, fallback latest n9.x + mandatory checksums.sha256)
+          $ffmpegVersion = 'n9.1'
+          $ffmpegRelease = $null
+          $ffmpegAsset = $null
+          try {
+            $ffmpegRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/autobuild-2026-12-16-13-58'
+            $ffmpegAsset = $ffmpegRelease.assets | Where-Object { $_.name -eq 'ffmpeg-n9.1-53-gc00b149001-win64-gpl-9.1.zip' } | Select-Object -First 1
+          } catch {
+            Write-Host "Pinned BtbN autobuild unavailable, falling back to stable latest n9.x asset"
+          }
+          if (-not $ffmpegAsset) {
+            $ffmpegRelease = Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest'
+            $ffmpegAsset = $ffmpegRelease.assets | Where-Object { $_.name -match '^ffmpeg-(n\d+\.\d+)-latest-win64-gpl-\d+\.\d+\.zip$' } | Select-Object -First 1
+            if ($ffmpegAsset -and $ffmpegAsset.name -match '^ffmpeg-(n\d+\.\d+)-') {
+              $ffmpegVersion = $Matches[1]
+            }
+          }
+          $ffmpegSumAsset = $ffmpegRelease.assets | Where-Object { $_.name -eq 'checksums.sha256' } | Select-Object -First 1
+          if (-not $ffmpegAsset -or -not $ffmpegSumAsset) {
+            throw 'ffmpeg win64-gpl archive or checksums.sha256 missing in BtbN release'
+          }
           $ffmpegZip = Join-Path $dist 'ffmpeg.zip'
           Invoke-WebRequest -Headers $headers -Uri $ffmpegAsset.browser_download_url -OutFile $ffmpegZip
+          $ffmpegSumsText = [System.Text.Encoding]::UTF8.GetString((Invoke-WebRequest -Headers $headers -Uri $ffmpegSumAsset.browser_download_url).Content)
+          $escapedZipName = [regex]::Escape($ffmpegAsset.name)
+          $ffmpegSumLine = $ffmpegSumsText -split "`n" | Where-Object { $_ -match "(?i)^\s*([0-9a-f]{64})\s+\*?(?:\./)?$escapedZipName\s*$" } | Select-Object -First 1
+          if (-not $ffmpegSumLine) {
+            throw "No SHA-256 entry for $($ffmpegAsset.name) in checksums.sha256"
+          }
+          $ffmpegExpectedZipSha = ($ffmpegSumLine.Trim() -split '\s+')[0]
+          $null = Assert-FileSha256 $ffmpegZip $ffmpegExpectedZipSha $ffmpegAsset.name
           $ffmpegTmp = Join-Path $dist 'ffmpeg-unpack'
           Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegTmp -Force
           $ffmpegExe = Get-ChildItem -Path $ffmpegTmp -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
@@ -89,26 +140,27 @@ jobs:
           $manifest = [ordered]@{
             schema_version = 1
             project = 'RustCatch'
-            component_set_id = "ytdlp-$ytdlpVersion-deno-$denoVersion-ffmpeg-n9.0"
+            component_set_id = "ytdlp-$ytdlpTag-deno-$denoTag-ffmpeg-$ffmpegVersion"
             status = 'resolved_verified'
             resolved_at_utc = (Get-Date).ToUniversalTime().ToString('o')
             platform_triple = 'x86_64-pc-windows-msvc'
             components = @(
-              [ordered]@{ id = 'yt-dlp'; role = 'extract_transfer_postprocess'; version = $ytdlpVersion; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense' }
-              [ordered]@{ id = 'yt-dlp-ejs'; role = 'bundled_signature_solver'; version = $ytdlpVersion; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'bundled_in_yt_dlp_executable'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense and bundled notices' }
-              [ordered]@{ id = 'deno'; role = 'javascript_runtime'; version = $denoVersion; sha256 = $denoSha; relative_executable = 'components/deno/deno.exe'; compatibility_verified = $true; status = 'verified'; source_url = $denoAsset.browser_download_url; license = 'MIT' }
-              [ordered]@{ id = 'ffmpeg'; role = 'mux_transcode'; version = 'n9.0'; sha256 = $ffmpegSha; relative_executable = 'components/ffmpeg/ffmpeg.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'GPL-3.0-or-later' }
-              [ordered]@{ id = 'ffprobe'; role = 'media_inspection'; version = 'n9.0'; sha256 = $ffprobeSha; relative_executable = 'components/ffmpeg/ffprobe.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'GPL-3.0-or-later' }
+              [ordered]@{ id = 'yt-dlp'; role = 'extract_transfer_postprocess'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense' }
+              [ordered]@{ id = 'yt-dlp-ejs'; role = 'bundled_signature_solver'; version = $ytdlpTag; sha256 = $ytdlpSha; relative_executable = 'components/yt-dlp/yt-dlp.exe'; compatibility_verified = $true; status = 'bundled_in_yt_dlp_executable'; source_url = $ytdlpAsset.browser_download_url; license = 'Unlicense and bundled notices' }
+              [ordered]@{ id = 'deno'; role = 'javascript_runtime'; version = $denoTag; sha256 = $denoSha; relative_executable = 'components/deno/deno.exe'; compatibility_verified = $true; status = 'verified'; source_url = $denoAsset.browser_download_url; license = 'MIT' }
+              [ordered]@{ id = 'ffmpeg'; role = 'mux_transcode'; version = $ffmpegVersion; sha256 = $ffmpegSha; relative_executable = 'components/ffmpeg/ffmpeg.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'GPL-3.0-or-later' }
+              [ordered]@{ id = 'ffprobe'; role = 'media_inspection'; version = $ffmpegVersion; sha256 = $ffprobeSha; relative_executable = 'components/ffmpeg/ffprobe.exe'; compatibility_verified = $true; status = 'verified'; source_url = $ffmpegAsset.browser_download_url; license = 'GPL-3.0-or-later' }
             )
-            note = 'Generated in GitHub Actions from official release assets. Hashes are computed from the exact bundled files.'
+            note = 'Generated in GitHub Actions from pinned/verified official release assets and verified against upstream SHA-256 manifests.'
           }
-          $manifest | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $dist 'resolved-COMPONENT_LOCK.json') -Encoding UTF8
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path $dist 'resolved-COMPONENT_LOCK.json'), ($manifest | ConvertTo-Json -Depth 8), $utf8NoBom)
 
       - name: Assemble dist/ Portable & Extension Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/rustcatch-win64/extension
-          New-Item -ItemType Directory -Force -Path dist/rustcatch-win64/components
+          New-Item -ItemType Directory -Force -Path dist/rustcatch-win64/extension | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/rustcatch-win64/components | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/rustcatch.exe dist/rustcatch-win64/
           Copy-Item target/x86_64-pc-windows-msvc/release/rustcatch-cli.exe dist/rustcatch-win64/
           Copy-Item target/x86_64-pc-windows-msvc/release/rustcatch-mcp.exe dist/rustcatch-win64/
@@ -117,13 +169,41 @@ jobs:
           Copy-Item dist/components/* dist/rustcatch-win64/components/ -Recurse -Force
           Copy-Item dist/resolved-COMPONENT_LOCK.json dist/rustcatch-win64/COMPONENT_LOCK.json -Force
           Copy-Item THIRD_PARTY_NOTICES, LICENSE, agent.md, examples/config.toml dist/rustcatch-win64/
-          Compress-Archive -Path dist/rustcatch-win64/* -DestinationPath dist/rustcatch-win64-portable-unsigned-test.zip
+
+      - name: Smoke Test Packaged Component Lock (doctor --verify-components)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = 'dist/rustcatch-win64/rustcatch-cli.exe'
+          New-Item -ItemType Directory -Force -Path dist/smoke/data, dist/smoke/logs | Out-Null
+          try {
+            $jsonOut = & $cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --json doctor --verify-components
+            if ($LASTEXITCODE -ne 0) {
+              throw "doctor --verify-components failed with exit code $LASTEXITCODE`: $jsonOut"
+            }
+            $doc = $jsonOut | ConvertFrom-Json
+            if ($doc.component_lock_status -ne 'resolved_verified') {
+              throw "Expected component_lock_status=resolved_verified, got $($doc.component_lock_status)"
+            }
+            if ($null -ne $doc.component_verify_error) {
+              throw "Component verification error: $($doc.component_verify_error)"
+            }
+            Write-Host "Packaged component lock verified OK: component_lock_status=$($doc.component_lock_status)"
+          } finally {
+            & $cli --data-dir dist/smoke/data --log-dir dist/smoke/logs --no-autostart --json daemon stop | Out-Null
+            Remove-Item -Recurse -Force dist/smoke -ErrorAction SilentlyContinue
+          }
+
+      - name: Compress Portable Release Zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/rustcatch-win64/* -DestinationPath dist/rustcatch-win64-portable.zip -Force
 
       - name: Upload Release Bundle
         uses: actions/upload-artifact@v4
         with:
-          name: rustcatch-win64-portable-unsigned-test
-          path: dist/rustcatch-win64-portable-unsigned-test.zip
+          name: rustcatch-win64-portable
+          path: dist/rustcatch-win64-portable.zip
 
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -131,6 +211,6 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
-          files: dist/rustcatch-win64-portable-unsigned-test.zip
+          files: dist/rustcatch-win64-portable.zip

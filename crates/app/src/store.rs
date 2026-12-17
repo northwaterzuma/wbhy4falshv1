@@ -41,6 +41,8 @@ pub struct PersistedState {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub default_download_dir: Option<String>,
+    #[serde(default)]
+    pub use_system_cjk_font: bool,
 }
 
 impl Default for PersistedState {
@@ -60,6 +62,7 @@ impl Default for PersistedState {
             network_mode: default_network_mode(),
             proxy_url: None,
             default_download_dir: None,
+            use_system_cjk_font: false,
         }
     }
 }
