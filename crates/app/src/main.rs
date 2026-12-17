@@ -130,6 +130,9 @@ fn spawn_background_reactor(
                     let should_show = std::mem::take(&mut app.pending_show_window);
                     let should_hide = std::mem::take(&mut app.pending_hide_window);
                     if should_quit {
+                        for id in app.coordinator.tasks.keys().cloned().collect::<Vec<_>>() {
+                            app.worker.cancel(&id);
+                        }
                         app.force_quit = true;
                         app.persist_state();
                         if let Some(ref mut tray) = app.tray_handle {
@@ -145,7 +148,8 @@ fn spawn_background_reactor(
                     native_post_close_window(hwnd);
                     egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     egui_ctx.request_repaint();
-                    break;
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    std::process::exit(0);
                 }
                 if should_show {
                     native_show_and_focus_window(hwnd);
