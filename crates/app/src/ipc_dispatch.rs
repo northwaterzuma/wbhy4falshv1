@@ -88,11 +88,12 @@ fn parse_engine_mode(raw: Option<&str>) -> Result<DownloadEngineMode, IpcRespons
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         None | Some("") | Some("auto") => Ok(DownloadEngineMode::Auto),
         Some("native") | Some("native_http") => Ok(DownloadEngineMode::NativeHttp),
+        Some("ftp") | Some("native_ftp") => Ok(DownloadEngineMode::NativeFtp),
         Some("ytdlp") | Some("yt-dlp") => Ok(DownloadEngineMode::YtDlp),
         Some(other) => Err(IpcResponse::err(
             2,
             ErrorCode::InvalidRequest,
-            format!("Unsupported engine '{}'; expected auto|native|ytdlp", other),
+            format!("Unsupported engine '{}'; expected auto|native|ftp|ytdlp", other),
         )),
     }
 }
@@ -323,12 +324,29 @@ impl RustCatchDesktopApp {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
         };
         let parsed = match url::Url::parse(raw_url) {
-            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-            _ => {
+            Ok(u) if matches!(u.scheme(), "http" | "https" | "ftp" | "ftps") => u,
+            Ok(u) if u.scheme().eq_ignore_ascii_case("sftp") => {
                 return IpcResponse::err(
                     2,
                     ErrorCode::InvalidRequest,
-                    "Invalid URL (only http/https supported)",
+                    "SFTP (SSH File Transfer Protocol) is not supported; use http/https/ftp/ftps",
+                );
+            }
+            Ok(u) => {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "Unsupported URL scheme '{}' (only http/https/ftp/ftps supported)",
+                        u.scheme()
+                    ),
+                );
+            }
+            Err(_) => {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    "Invalid URL (only http/https/ftp/ftps supported)",
                 );
             }
         };
@@ -371,7 +389,7 @@ impl RustCatchDesktopApp {
         let media_intent = media_id.as_ref().map(|_| default_media_intent());
         let routed_engine = select_download_engine(raw_url, media_intent.as_ref(), engine_mode);
 
-        let source = if routed_engine == "native_http" {
+        let source = if matches!(routed_engine, "native_http" | "native_ftp") {
             SourceSpec::DirectHttp {
                 url: raw_url.to_string(),
                 page_url: None,

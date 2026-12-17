@@ -2081,17 +2081,20 @@ dependencies = [
 name = "mdm-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "crc32fast",
  "flate2",
  "hex",
  "mdm-ipc",
+ "native-tls",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-native-tls",
  "url",
 ]
 

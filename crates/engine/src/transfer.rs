@@ -3,7 +3,10 @@
 //! dynamic 4 MiB tail-splitting with `generation` fencing, `SharedRateLimiter`,
 //! durable atomic checkpoints, and full HTTP site-dialogue telemetry.
 
-use crate::auth::should_forward_credentials_on_redirect;
+use crate::auth::{
+    AuthScheme, build_basic_auth_header, build_digest_auth_header, extract_url_credentials,
+    parse_www_authenticate_headers, select_auth_challenge, should_forward_credentials_on_redirect,
+};
 use crate::checkpoint::TransferCheckpoint;
 use crate::http_validator::{
     RangeResponseDecision, SourceValidator, evaluate_range_response, parse_content_range,
@@ -173,6 +176,7 @@ pub struct TransferResult {
 struct ProbeOutcome {
     effective_url: String,
     forward_credentials: bool,
+    url_credentials: Option<(String, String)>,
     validator: SourceValidator,
     supports_range: bool,
 }
@@ -397,6 +401,7 @@ fn build_request_headers(
     allow_credentials: bool,
     range_header: Option<&str>,
     if_range: Option<&str>,
+    dynamic_auth: Option<&str>,
 ) -> (HeaderMap, BTreeMap<String, String>) {
     let mut map = HeaderMap::new();
     let mut logged = BTreeMap::new();
@@ -438,7 +443,23 @@ fn build_request_headers(
             HeaderValue::from_str(v),
         ) {
             map.insert(name, val);
-            logged.insert(k.clone(), v.clone());
+            logged.insert(
+                k.clone(),
+                if is_cred {
+                    "[REDACTED]".to_string()
+                } else {
+                    v.clone()
+                },
+            );
+        }
+    }
+
+    if allow_credentials {
+        if let Some(auth_val) = dynamic_auth {
+            if let Ok(val) = HeaderValue::from_str(auth_val) {
+                map.insert(reqwest::header::AUTHORIZATION, val);
+                logged.insert("Authorization".to_string(), "[REDACTED]".to_string());
+            }
         }
     }
 
@@ -508,14 +529,28 @@ fn classify_terminal_http_status(status: u16, headers: &HeaderMap) -> ErrorDetai
     }
 }
 
-/// Sends an HTTP request while manually resolving redirects so every hop is logged
-/// and credentials (`Authorization` / `Cookie`) are stripped on cross-origin hops.
+fn request_uri_for_digest(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(u) => match u.query() {
+            Some(q) => format!("{}?{}", u.path(), q),
+            None => u.path().to_string(),
+        },
+        Err(_) => "/".to_string(),
+    }
+}
+
+/// Sends an HTTP request while manually resolving redirects so every hop is logged,
+/// URL userinfo is never forwarded blindly or logged, `Authorization` / `Cookie`
+/// are stripped on cross-origin hops, and 401 Basic / RFC 7616 SHA-256 Digest challenges
+/// are handled without SSPI fallback downgrades.
+#[allow(clippy::too_many_arguments)]
 async fn send_with_redirects<F>(
     client: &reqwest::Client,
     method: reqwest::Method,
     initial_url: &str,
     extra_headers: &BTreeMap<String, String>,
     initial_forward_creds: bool,
+    initial_creds: Option<&(String, String)>,
     range_header: Option<&str>,
     if_range: Option<&str>,
     segment_id: Option<u32>,
@@ -525,12 +560,21 @@ async fn send_with_redirects<F>(
 where
     F: Fn(HttpDialogueRecord) + Send + Sync,
 {
-    let mut current_url = initial_url.to_string();
+    let (clean_initial, extracted_creds) = extract_url_credentials(initial_url);
+    let active_creds = initial_creds.cloned().or(extracted_creds);
+    let mut current_url = clean_initial;
     let mut forward_creds = initial_forward_creds;
+    let mut dynamic_auth: Option<String> = None;
+    let mut auth_retried_for_hop = false;
 
-    for _hop in 0..=MAX_REDIRECTS {
-        let (headers, req_logged) =
-            build_request_headers(extra_headers, forward_creds, range_header, if_range);
+    for _hop in 0..=(MAX_REDIRECTS + 4) {
+        let (headers, req_logged) = build_request_headers(
+            extra_headers,
+            forward_creds,
+            range_header,
+            if_range,
+            dynamic_auth.as_deref(),
+        );
         on_dialogue(HttpDialogueRecord {
             event: "http_request".to_string(),
             method: Some(method.as_str().to_string()),
@@ -594,14 +638,16 @@ where
                 retryable: false,
                 retry_after_ms: None,
             })?;
-            let next_url = resolved.to_string();
-            let same_origin = should_forward_credentials_on_redirect(&current_url, &next_url);
+            let (next_clean_url, _) = extract_url_credentials(resolved.as_str());
+            let same_origin = should_forward_credentials_on_redirect(&current_url, &next_clean_url);
             forward_creds = forward_creds && same_origin;
+            dynamic_auth = None;
+            auth_retried_for_hop = false;
 
             on_dialogue(HttpDialogueRecord {
                 event: "redirect".to_string(),
                 method: Some(method.as_str().to_string()),
-                url: next_url.clone(),
+                url: next_clean_url.clone(),
                 segment_id,
                 status_code: Some(status),
                 req_headers: BTreeMap::new(),
@@ -616,8 +662,90 @@ where
                 }),
             });
 
-            current_url = next_url;
+            current_url = next_clean_url;
             continue;
+        }
+
+        if status == 401 {
+            let raw_auth_vals: Vec<&str> = resp
+                .headers()
+                .get_all(reqwest::header::WWW_AUTHENTICATE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            let parsed_challenges = parse_www_authenticate_headers(&raw_auth_vals);
+            let schemes: Vec<AuthScheme> = parsed_challenges.iter().map(|c| c.scheme).collect();
+            let selected_scheme = if schemes.is_empty() {
+                None
+            } else {
+                match select_auth_challenge(&schemes, false) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        on_dialogue(HttpDialogueRecord {
+                            event: "http_response".to_string(),
+                            method: Some(method.as_str().to_string()),
+                            url: current_url.clone(),
+                            segment_id,
+                            status_code: Some(status),
+                            req_headers: BTreeMap::new(),
+                            resp_headers: resp_logged,
+                            latency_ms: Some(latency_ms),
+                            bytes_transferred: None,
+                            error_code: Some("AuthRequired".to_string()),
+                            hint_for_ai: Some(err.message.clone()),
+                        });
+                        return Err(err);
+                    }
+                }
+            };
+
+            if !auth_retried_for_hop && forward_creds {
+                if let (Some(scheme), Some((user, pass))) = (selected_scheme, &active_creds)
+                {
+                    let auth_val = match scheme {
+                        AuthScheme::Basic => Some(build_basic_auth_header(user, pass)),
+                        AuthScheme::Digest => {
+                            let ch = parsed_challenges
+                                .iter()
+                                .find(|c| c.scheme == AuthScheme::Digest)
+                                .expect("digest challenge present");
+                            let uri = request_uri_for_digest(&current_url);
+                            let cnonce = "0a4f113b";
+                            Some(build_digest_auth_header(
+                                method.as_str(),
+                                &uri,
+                                user,
+                                pass,
+                                ch,
+                                1,
+                                cnonce,
+                            )?)
+                        }
+                        _ => None,
+                    };
+                    if let Some(header_val) = auth_val {
+                        on_dialogue(HttpDialogueRecord {
+                            event: "http_response".to_string(),
+                            method: Some(method.as_str().to_string()),
+                            url: current_url.clone(),
+                            segment_id,
+                            status_code: Some(status),
+                            req_headers: BTreeMap::new(),
+                            resp_headers: resp_logged,
+                            latency_ms: Some(latency_ms),
+                            bytes_transferred: None,
+                            error_code: Some("HTTP_401".to_string()),
+                            hint_for_ai: Some(format!(
+                                "Received 401 challenge ({:?}); retrying with redacted credentials",
+                                scheme
+                            )),
+                        });
+                        dynamic_auth = Some(header_val);
+                        auth_retried_for_hop = true;
+                        continue;
+                    }
+                }
+            }
         }
 
         on_dialogue(HttpDialogueRecord {
@@ -635,7 +763,11 @@ where
             } else {
                 None
             },
-            hint_for_ai: None,
+            hint_for_ai: if status == 401 && !forward_creds {
+                Some("Cross-origin redirect: credentials withheld on 401 challenge".to_string())
+            } else {
+                None
+            },
         });
 
         return Ok((resp, current_url, forward_creds));
@@ -658,12 +790,14 @@ async fn probe_source<F>(
 where
     F: Fn(HttpDialogueRecord) + Send + Sync,
 {
+    let (_, extracted_creds) = extract_url_credentials(&config.url);
     let (head_resp, eff_url, creds) = send_with_redirects(
         client,
         reqwest::Method::HEAD,
         &config.url,
         &config.extra_headers,
         true,
+        extracted_creds.as_ref(),
         None,
         None,
         None,
@@ -672,6 +806,7 @@ where
     )
     .await?;
 
+    let active_creds = if creds { extracted_creds } else { None };
     let head_status = head_resp.status().as_u16();
     if head_status == 200 {
         let headers = head_resp.headers();
@@ -692,6 +827,7 @@ where
             return Ok(ProbeOutcome {
                 effective_url: eff_url,
                 forward_credentials: creds,
+                url_credentials: active_creds,
                 validator,
                 supports_range: true,
             });
@@ -700,6 +836,7 @@ where
             return Ok(ProbeOutcome {
                 effective_url: eff_url,
                 forward_credentials: creds,
+                url_credentials: active_creds,
                 validator,
                 supports_range: false,
             });
@@ -715,6 +852,7 @@ where
         &eff_url,
         &config.extra_headers,
         creds,
+        active_creds.as_ref(),
         Some("bytes=0-0"),
         None,
         None,
@@ -723,6 +861,7 @@ where
     )
     .await?;
 
+    let probe_url_creds = if probe_creds { active_creds } else { None };
     let status = probe_resp.status().as_u16();
     let headers = probe_resp.headers();
     let etag = header_str(headers, "etag");
@@ -743,6 +882,7 @@ where
             Ok(ProbeOutcome {
                 effective_url: probe_url,
                 forward_credentials: probe_creds,
+                url_credentials: probe_url_creds,
                 validator,
                 supports_range: true,
             })
@@ -756,6 +896,7 @@ where
             Ok(ProbeOutcome {
                 effective_url: probe_url,
                 forward_credentials: probe_creds,
+                url_credentials: probe_url_creds,
                 validator,
                 supports_range: false,
             })
@@ -789,7 +930,7 @@ fn save_runtime_checkpoint(rt: &PlannerRuntime) -> Result<(), ErrorDetail> {
     ckpt.save_durable(&rt.state_path)
 }
 
-async fn acquire_rate_budget(
+pub(crate) async fn acquire_rate_budget(
     limiter: &SharedRateLimiter,
     requested: usize,
     cancel_flag: &AtomicBool,
@@ -845,6 +986,7 @@ async fn run_segment_worker<P, F>(
     client: reqwest::Client,
     effective_url: String,
     forward_creds: bool,
+    url_creds: Option<(String, String)>,
     config: TransferConfig,
     limiter: SharedRateLimiter,
     cancel_flag: Arc<AtomicBool>,
@@ -905,6 +1047,7 @@ where
             &effective_url,
             &config.extra_headers,
             forward_creds,
+            url_creds.as_ref(),
             Some(&range_hdr),
             if_range.as_deref(),
             Some(lease.segment_id),
@@ -1180,6 +1323,7 @@ async fn run_single_stream<P, F>(
     client: &reqwest::Client,
     effective_url: &str,
     forward_creds: bool,
+    url_creds: Option<&(String, String)>,
     config: &TransferConfig,
     part_path: &Path,
     limiter: &SharedRateLimiter,
@@ -1198,6 +1342,7 @@ where
         effective_url,
         &config.extra_headers,
         forward_creds,
+        url_creds,
         None,
         None,
         None,
@@ -1258,7 +1403,7 @@ where
     Ok((written, total_bytes))
 }
 
-fn stream_sha256_file(path: &Path) -> Result<String, ErrorDetail> {
+pub(crate) fn stream_sha256_file(path: &Path) -> Result<String, ErrorDetail> {
     let mut f = File::open(path).map_err(|e| ErrorDetail {
         code: ErrorCode::InternalError,
         message: format!("Failed to open file for SHA-256 verification: {}", e),
@@ -1282,7 +1427,7 @@ fn stream_sha256_file(path: &Path) -> Result<String, ErrorDetail> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn resolve_collision_safe_path(
+pub(crate) fn resolve_collision_safe_path(
     output_dir: &Path,
     clean_name: &str,
     policy: CollisionPolicy,
@@ -1368,6 +1513,7 @@ where
             &client,
             &probe.effective_url,
             probe.forward_credentials,
+            probe.url_credentials.as_ref(),
             &config,
             &part_path,
             &limiter,
@@ -1505,9 +1651,22 @@ where
         let rt = Arc::clone(&runtime);
         let prog = Arc::clone(&on_progress);
         let dlg = Arc::clone(&on_dialogue);
+        let uc = probe.url_credentials.clone();
         join_set.spawn(async move {
-            run_segment_worker(wid, c, eff, probe.forward_credentials, cfg, lim, cf, rt, prog, dlg)
-                .await
+            run_segment_worker(
+                wid,
+                c,
+                eff,
+                probe.forward_credentials,
+                uc,
+                cfg,
+                lim,
+                cf,
+                rt,
+                prog,
+                dlg,
+            )
+            .await
         });
     }
 

@@ -49,8 +49,12 @@
 ## 三、全量命令与参数速查（1:1 覆盖所有软件交互）
 
 ### 1. `task` —— 下载任务全生命周期管理
-- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ytdlp>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
+- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ftp|ytdlp>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
   - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
+  - **支持协议与认证**：
+    - `http://` / `https://`：支持 HTTP `Basic` 与 RFC 7616 `SHA-256` `Digest` 认证（可在 URL 中携带 `user:pass@`；跨站重定向自动剥离 `Authorization`/`Cookie` 与凭据，JSONL 对话日志中 `Authorization` 与 `PASS` 自动脱敏；仅支持 SSPI 协议且无 Basic/Digest 时清晰拒绝）。
+    - `ftp://` / `ftps://`：原生 FTP/FTPS 引擎支持 `EPSV`/`PASV`、`FEAT` 协商、`USER`/`PASS` 脱敏、`MDTM`/`SIZE` + `REST` 断点续传（服务端文件变更时自动从 0 重置 `.part`）。`ftps://host[:990]/...` 使用隐式 TLS，`ftps://host:<非990端口>/...` 使用显式 `AUTH TLS` + `PBSZ 0` + `PROT P` 并拒绝降级明文。
+    - `sftp://`：显式拒绝并返回退出码 `2`（`InvalidRequest`）。
 - `task list [--category <cat>] [--state <state>] [--queue <id>] [--search <kw>] [--limit <N>]`
 - `task show <task_id>`：返回快照、速度、`owned_artifact_paths`、错误码与原因（URL 已脱敏）。
 - `task pause [<task_id>] [--all]`：暂停指定任务或全部活跃任务（立即释放断点并终止子进程树）。
@@ -65,7 +69,7 @@
 - `task reveal <task_id>`：在系统文件管理器中定位已完成文件。
 
 ### 2. `media` —— 媒体路由与探测
-- `media inspect <url>`：返回将被路由的引擎（`native_http` 或 `ytdlp`）、YouTube 标准化 ID 与推荐文件名。
+- `media inspect <url>`：返回将被路由的引擎（`native_http`、`native_ftp` 或 `ytdlp`）、YouTube 标准化 ID 与推荐文件名。
 
 ### 3. `batch` —— 批量导入与脱敏导出
 - `batch add --file <urls.txt> [--queue <id>] [--start-now]`：按行校验并去重导入 URL 列表。

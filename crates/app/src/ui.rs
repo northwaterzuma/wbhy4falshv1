@@ -988,7 +988,7 @@ impl RustCatchDesktopApp {
         let trimmed = raw_url.trim();
         self.dialog_error = None;
         if trimmed.is_empty() {
-            self.dialog_error = Some("请输入 HTTP/HTTPS 直链或视频页面地址".to_string());
+            self.dialog_error = Some("请输入 HTTP/HTTPS/FTP/FTPS 直链或视频页面地址".to_string());
             return false;
         }
         let parsed = match url::Url::parse(trimmed) {
@@ -998,9 +998,15 @@ impl RustCatchDesktopApp {
                 return false;
             }
         };
-        if !matches!(parsed.scheme(), "http" | "https") {
+        if parsed.scheme().eq_ignore_ascii_case("sftp") {
+            self.dialog_error = Some(
+                "不支持 SFTP (SSH 文件传输协议)；请使用 http/https/ftp/ftps".to_string(),
+            );
+            return false;
+        }
+        if !matches!(parsed.scheme(), "http" | "https" | "ftp" | "ftps") {
             self.dialog_error = Some(format!(
-                "不支持的协议: {}（仅支持 http/https）",
+                "不支持的协议: {}（仅支持 http/https/ftp/ftps）",
                 parsed.scheme()
             ));
             return false;
@@ -1088,7 +1094,7 @@ impl RustCatchDesktopApp {
             media_intent.as_ref(),
             DownloadEngineMode::Auto,
         );
-        let source = if routed_engine == "native_http" {
+        let source = if matches!(routed_engine, "native_http" | "native_ftp") {
             SourceSpec::DirectHttp {
                 url: self.pending_url.clone(),
                 page_url: None,

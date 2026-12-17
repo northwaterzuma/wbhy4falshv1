@@ -126,7 +126,7 @@ pub struct TaskCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum TaskSubcmd {
-    /// Add a new HTTP/HTTPS or video URL download task
+    /// Add a new HTTP/HTTPS/FTP/FTPS or video URL download task
     Add {
         url: String,
         #[arg(long)]
@@ -139,7 +139,7 @@ pub enum TaskSubcmd {
         queue: Option<String>,
         #[arg(long)]
         connections: Option<u8>,
-        #[arg(long, value_parser = ["auto", "native", "ytdlp"])]
+        #[arg(long, value_parser = ["auto", "native", "ftp", "ytdlp"])]
         engine: Option<String>,
         #[arg(long)]
         queued: bool,

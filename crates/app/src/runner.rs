@@ -7,10 +7,11 @@
 use crate::process_tree::{ChildWaitOutcome, ManagedChild};
 use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
 use mdm_engine::{
-    GrabberRequest, GrabberRunSummary, NetworkTestResult, PeriodicSyncOutcome, PeriodicSyncRequest,
-    SharedRateLimiter, TransferConfig, ZipExtractResult, ZipPreviewResult, execute_http_download,
-    execute_periodic_sync, execute_site_grab, extract_remote_zip_entry, fetch_remote_zip_preview,
-    normalize_network_mode, redact_proxy_url, test_network_connectivity,
+    FtpTransferConfig, GrabberRequest, GrabberRunSummary, NetworkTestResult, PeriodicSyncOutcome,
+    PeriodicSyncRequest, SharedRateLimiter, TransferConfig, ZipExtractResult, ZipPreviewResult,
+    execute_ftp_download, execute_http_download, execute_periodic_sync, execute_site_grab,
+    extract_remote_zip_entry, fetch_remote_zip_preview, normalize_network_mode, redact_proxy_url,
+    test_network_connectivity,
 };
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
 use mdm_tools::{
@@ -34,10 +35,12 @@ pub enum DownloadEngineMode {
     #[default]
     Auto,
     NativeHttp,
+    NativeFtp,
     YtDlp,
 }
 
-/// Routes media sites / HLS / DASH / MediaIntent URLs to `ytdlp`, and ordinary direct links to `native_http`.
+/// Routes media sites / HLS / DASH / MediaIntent URLs to `ytdlp`, `ftp`/`ftps` to `native_ftp`,
+/// and ordinary direct HTTP/HTTPS links to `native_http`.
 pub fn select_download_engine(
     raw_url: &str,
     media_intent: Option<&MediaIntent>,
@@ -45,6 +48,7 @@ pub fn select_download_engine(
 ) -> &'static str {
     match mode {
         DownloadEngineMode::NativeHttp => return "native_http",
+        DownloadEngineMode::NativeFtp => return "native_ftp",
         DownloadEngineMode::YtDlp => return "ytdlp",
         DownloadEngineMode::Auto => {}
     }
@@ -54,6 +58,9 @@ pub fn select_download_engine(
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
         return "native_http";
     };
+    if matches!(parsed.scheme(), "ftp" | "ftps") {
+        return "native_ftp";
+    }
     let path_lower = parsed.path().to_ascii_lowercase();
     if path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd") {
         return "ytdlp";
@@ -765,6 +772,131 @@ fn handle_native_http_request(
     }
 }
 
+fn handle_native_ftp_request(
+    request: StartRequest,
+    event_tx: &WorkerEventSender,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "ftp_native",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Native FTP/FTPS transfer starting".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    let root = install_root();
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    let cfg = FtpTransferConfig::new(
+        request.task_id.clone(),
+        request.page_url.clone(),
+        out_dir.clone(),
+        request.file_name_hint.clone(),
+    );
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "启动原生 FTP/FTPS 引擎 ({})，保存目录: {}",
+            mdm_ipc::redact_sensitive_url(&request.page_url),
+            out_dir.display()
+        ),
+    );
+
+    let prog_tx = event_tx.clone();
+    let prog_task_id = request.task_id.clone();
+    let prog_attempt_id = request.attempt_id.clone();
+    let dialogue_cb = Arc::clone(&dialogue);
+
+    let outcome = tokio_rt.block_on(execute_ftp_download(
+        cfg,
+        rate_limiter.clone(),
+        Arc::clone(cancel_flag),
+        move |p| {
+            let _ = prog_tx.send(WorkerEvent::Progress {
+                task_id: prog_task_id.clone(),
+                attempt_id: prog_attempt_id.clone(),
+                bytes: p.bytes_received,
+                total_bytes: p.total_bytes,
+                speed_bps: p.speed_bps,
+            });
+        },
+        move |rec| {
+            dialogue_cb.record(
+                &rec.event,
+                SiteDialogueDetails {
+                    method: rec.method,
+                    url: Some(rec.url),
+                    segment_id: rec.segment_id,
+                    status_code: rec.status_code,
+                    req_headers: rec.req_headers,
+                    resp_headers: rec.resp_headers,
+                    latency_ms: rec.latency_ms,
+                    bytes_transferred: rec.bytes_transferred,
+                    body_preview: None,
+                    error_code: rec.error_code,
+                    hint_for_ai: rec.hint_for_ai,
+                },
+            );
+        },
+    ));
+
+    match outcome {
+        Ok(res) => {
+            let final_str = res.final_path.to_string_lossy().to_string();
+            let sha_prefix: String = res.sha256.chars().take(12).collect();
+            let summary = format!(
+                "原生 FTP/FTPS 下载完成 ({:?}): {} | {} B | 断点续传={} B | SHA256={}...",
+                res.security,
+                final_str,
+                res.bytes_received,
+                res.resumed_from_bytes,
+                sha_prefix
+            );
+            log(event_tx, &request.task_id, summary.clone());
+            dialogue.finish("completed", None, Some(&summary));
+            let _ = event_tx.send(WorkerEvent::Completed {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+                final_path: Some(final_str),
+            });
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            log(event_tx, &request.task_id, "原生 FTP/FTPS 任务已暂停并保存断点");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+        }
+        Err(err) => {
+            let code_str = format!("{:?}", err.code);
+            dialogue.finish("failed", Some(&code_str), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{}: {}", code_str, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
+        }
+    }
+}
+
 enum RunOnceOutcome {
     Finished {
         success: bool,
@@ -790,6 +922,17 @@ fn handle_request(
     );
     if engine == "native_http" {
         handle_native_http_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
+    if engine == "native_ftp" {
+        handle_native_ftp_request(
             request,
             event_tx,
             log_store,
