@@ -200,6 +200,7 @@ fn options_changes_persist_and_reload_cleanly() {
             Some("http://127.0.0.1:7890".to_string()),
             false,
             true,
+            false,
         );
     }
 

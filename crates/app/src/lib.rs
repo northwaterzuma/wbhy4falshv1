@@ -1,4 +1,5 @@
 pub mod app;
+pub mod autostart;
 pub mod batch;
 pub mod capture;
 pub mod control_ipc;
@@ -16,8 +17,10 @@ pub mod sync;
 pub mod table_view;
 pub mod task_coordinator;
 pub mod theme;
+pub mod tray;
 pub mod ui;
 
+pub use autostart::*;
 pub use batch::*;
 pub use capture::*;
 pub use control_ipc::*;
@@ -34,4 +37,5 @@ pub use sync::*;
 pub use table_view::*;
 pub use task_coordinator::*;
 pub use theme::*;
+pub use tray::*;
 pub use ui::*;

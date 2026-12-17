@@ -10,7 +10,50 @@ impl eframe::App for RustCatchDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
         if self.drain_ipc_requests() {
+            self.force_quit = true;
+            if let Some(ref mut tray) = self.tray_handle {
+                tray.shutdown();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        for ev in self.drain_tray_events() {
+            match ev {
+                crate::tray::TrayEvent::ShowWindow => {
+                    self.pending_show_window = true;
+                    self.hidden_to_tray = false;
+                }
+                crate::tray::TrayEvent::StartQueue => self.apply_action(AppAction::StartQueue),
+                crate::tray::TrayEvent::StopQueue => self.apply_action(AppAction::StopQueue),
+                crate::tray::TrayEvent::Quit => {
+                    self.force_quit = true;
+                    self.persist_state();
+                    if let Some(ref mut tray) = self.tray_handle {
+                        tray.shutdown();
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if self.pending_show_window {
+            self.pending_show_window = false;
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else if self.pending_hide_window {
+            self.pending_hide_window = false;
+            self.hidden_to_tray = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.close_to_tray
+            && !self.force_quit
+            && self.tray_handle.as_ref().is_some_and(|t| t.is_active())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+            self.status_message = "已最小化到系统托盘后台运行".to_string();
         }
         let desired_cjk =
             self.use_system_cjk_font || crate::fonts::env_requests_system_cjk_font();
@@ -47,6 +90,15 @@ impl eframe::App for RustCatchDesktopApp {
                     ui.separator();
                     if ui.button("移除任务记录").clicked() {
                         action = Some(AppAction::RemoveSelected);
+                    }
+                    ui.separator();
+                    if ui.button("退出 RustCatch").clicked() {
+                        self.force_quit = true;
+                        self.persist_state();
+                        if let Some(ref mut tray) = self.tray_handle {
+                            tray.shutdown();
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
                 ui.menu_button("下载(D)", |ui| {
@@ -241,6 +293,21 @@ impl eframe::App for RustCatchDesktopApp {
             },
         );
         let global_limit = self.worker.global_rate_limit();
+        let tray_tip = if active_count > 0 {
+            format!(
+                "RustCatch - 活跃: {} | 速度: {}",
+                active_count,
+                format_speed(total_speed)
+            )
+        } else {
+            format!("RustCatch - 就绪 ({} 个任务)", self.coordinator.tasks.len())
+        };
+        if tray_tip != self.last_tray_tip {
+            self.last_tray_tip = tray_tip.clone();
+            if let Some(ref tray) = self.tray_handle {
+                tray.update_tooltip(&tray_tip);
+            }
+        }
 
         egui::TopBottomPanel::bottom("idm_status_bar")
             .exact_height(24.0)
@@ -503,6 +570,7 @@ impl RustCatchDesktopApp {
                 let mut proxy_input = self.options_proxy_input.clone();
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
+                let mut launch_at_startup = self.options_launch_at_startup;
                 let dialogue_dir = self.log_store.site_dialogue_dir();
                 let mut save = false;
                 let mut cancel = false;
@@ -547,6 +615,10 @@ impl RustCatchDesktopApp {
                         });
                         ui.checkbox(&mut close_to_tray, "关闭窗口时最小化到托盘");
                         ui.checkbox(
+                            &mut launch_at_startup,
+                            "开机自动启动并最小化到托盘 (Windows)",
+                        );
+                        ui.checkbox(
                             &mut use_system_cjk,
                             "启用系统完整中文字体回退（支持生僻汉字，开启后多占约 57 MB 内存）",
                         );
@@ -569,6 +641,7 @@ impl RustCatchDesktopApp {
                 self.options_network_mode = net_mode;
                 self.options_proxy_input = proxy_input;
                 self.options_close_to_tray = close_to_tray;
+                self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
 
                 if save {
@@ -590,6 +663,7 @@ impl RustCatchDesktopApp {
                         proxy,
                         close_to_tray,
                         use_system_cjk,
+                        launch_at_startup,
                     );
                     keep_open = false;
                 } else if cancel {

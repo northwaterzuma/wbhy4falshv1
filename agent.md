@@ -78,8 +78,8 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`, `use_system_cjk_font`）。
-- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统完整生僻字字体回退）。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`）。
+- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
 - `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。
@@ -90,10 +90,12 @@
 - `network set --mode <system|manual|direct> [--proxy <url>]`：切换代理模式（`manual` 必须提供 `--proxy`，严禁失败后静默直连）。
 
 ### 8. `ui` —— 实时界面联动（当 GUI 运行时即时生效）
-- `ui status`：查看当前选中的分类、打开的弹窗与状态栏摘要。
+- `ui status`：查看当前选中的分类、打开的弹窗、状态栏摘要与托盘隐藏状态（`hidden_to_tray`）。
 - `ui select-category <category>`：切换主窗口分类过滤（如 `"已完成 (Finished)"`）。
 - `ui open-dialog <add|info|options|scheduler|log|about>`：唤起对应界面弹窗。
 - `ui close-dialog`：关闭当前弹窗。
+- `ui show`：从托盘显示并恢复主窗口焦点。
+- `ui hide`：将主窗口隐藏到系统托盘后台常驻。
 
 ### 9. `logs` —— 独立网站对话日志排障与清理
 - `logs list [--task <id>] [--host <domain>] [--failed-only] [--limit <N>]`：检索 `<log_dir>/index.jsonl`。

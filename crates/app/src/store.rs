@@ -43,6 +43,8 @@ pub struct PersistedState {
     pub default_download_dir: Option<String>,
     #[serde(default)]
     pub use_system_cjk_font: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
 }
 
 impl Default for PersistedState {
@@ -63,6 +65,7 @@ impl Default for PersistedState {
             proxy_url: None,
             default_download_dir: None,
             use_system_cjk_font: false,
+            launch_at_startup: false,
         }
     }
 }

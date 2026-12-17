@@ -326,6 +326,10 @@ pub enum UiSubcmd {
     OpenDialog { dialog: String },
     /// Close any currently open GUI dialog
     CloseDialog,
+    /// Show and restore the GUI main window from tray
+    Show,
+    /// Hide the GUI main window to system tray
+    Hide,
 }
 
 #[derive(Debug, Args)]
@@ -1068,6 +1072,8 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 call("ui.open_dialog", serde_json::json!({ "dialog": dialog }))
             }
             UiSubcmd::CloseDialog => call("ui.close_dialog", serde_json::json!({})),
+            UiSubcmd::Show => call("ui.show", serde_json::json!({})),
+            UiSubcmd::Hide => call("ui.hide", serde_json::json!({})),
         },
         Commands::Logs(l) => match &l.action {
             LogsSubcmd::List {

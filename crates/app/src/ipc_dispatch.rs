@@ -213,9 +213,29 @@ impl RustCatchDesktopApp {
                     "queue_running": self.queue_running,
                     "status_message": self.status_message,
                     "task_count": self.coordinator.tasks.len(),
+                    "hidden_to_tray": self.hidden_to_tray,
+                    "tray_active": self.tray_handle.as_ref().is_some_and(|t| t.is_active()),
                 })),
                 false,
             ),
+            "ui.show" => {
+                self.pending_show_window = true;
+                self.pending_hide_window = false;
+                self.hidden_to_tray = false;
+                (
+                    IpcResponse::ok(serde_json::json!({ "hidden_to_tray": false, "shown": true })),
+                    false,
+                )
+            }
+            "ui.hide" => {
+                self.pending_hide_window = true;
+                self.pending_show_window = false;
+                self.hidden_to_tray = true;
+                (
+                    IpcResponse::ok(serde_json::json!({ "hidden_to_tray": true, "hidden": true })),
+                    false,
+                )
+            }
             "ui.select_category" => {
                 let Some(cat) = args.get("category").and_then(|v| v.as_str()) else {
                     return (
@@ -818,6 +838,7 @@ impl RustCatchDesktopApp {
             "proxy_url": self.proxy_url,
             "global_rate_limit_bps": self.worker.global_rate_limit(),
             "use_system_cjk_font": self.use_system_cjk_font,
+            "launch_at_startup": self.launch_at_startup,
         });
         if let Some(key) = args.get("key").and_then(|v| v.as_str()) {
             let Some(val) = full.get(key) else {
@@ -881,6 +902,18 @@ impl RustCatchDesktopApp {
             }
             "use_system_cjk_font" => match raw_val.parse::<bool>() {
                 Ok(b) => self.use_system_cjk_font = b,
+                Err(_) => {
+                    return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
+            },
+            "launch_at_startup" => match raw_val.parse::<bool>() {
+                Ok(b) => {
+                    self.launch_at_startup = b;
+                    self.options_launch_at_startup = b;
+                    if let Err(err) = crate::autostart::apply_windows_autostart(b) {
+                        return IpcResponse::err(10, ErrorCode::InternalError, err);
+                    }
+                }
                 Err(_) => {
                     return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
                 }

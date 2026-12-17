@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 struct StartupArgs {
     headless: bool,
+    start_minimized: bool,
     data_dir: Option<PathBuf>,
     log_dir: Option<PathBuf>,
 }
@@ -11,6 +12,7 @@ struct StartupArgs {
 fn parse_startup_args() -> StartupArgs {
     let mut out = StartupArgs {
         headless: false,
+        start_minimized: false,
         data_dir: None,
         log_dir: None,
     };
@@ -18,6 +20,7 @@ fn parse_startup_args() -> StartupArgs {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => out.headless = true,
+            "--start-minimized" => out.start_minimized = true,
             "--data-dir" => {
                 if let Some(val) = args.next() {
                     out.data_dir = Some(PathBuf::from(val));
@@ -51,11 +54,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let start_minimized = startup.start_minimized;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustCatch Download Manager")
             .with_inner_size([1024.0, 640.0])
-            .with_min_inner_size([720.0, 420.0]),
+            .with_min_inner_size([720.0, 420.0])
+            .with_visible(!start_minimized),
         ..Default::default()
     };
     eframe::run_native(
@@ -73,6 +78,8 @@ fn main() -> eframe::Result<()> {
                 wake_ctx.request_repaint();
             });
             app.worker.set_wake_callback(Arc::clone(&wake_cb));
+            app.attach_system_tray(Some(Arc::clone(&wake_cb)));
+            app.hidden_to_tray = start_minimized;
             if let Err(err) = app.attach_ipc_server(&data_dir, &log_dir, Some(wake_cb)) {
                 app.log_store.append_daemon(
                     "error",

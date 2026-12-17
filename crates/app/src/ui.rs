@@ -171,6 +171,15 @@ pub struct RustCatchDesktopApp {
     pub options_max_connections: u8,
     pub options_network_mode: String,
     pub options_close_to_tray: bool,
+    pub launch_at_startup: bool,
+    pub options_launch_at_startup: bool,
+    pub hidden_to_tray: bool,
+    pub force_quit: bool,
+    pub pending_show_window: bool,
+    pub pending_hide_window: bool,
+    pub tray_handle: Option<crate::tray::SystemTrayHandle>,
+    pub tray_rx: Option<Receiver<crate::tray::TrayEvent>>,
+    pub last_tray_tip: String,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -222,6 +231,15 @@ impl Default for RustCatchDesktopApp {
             options_max_connections: 8,
             options_network_mode: "system".to_string(),
             options_close_to_tray: true,
+            launch_at_startup: false,
+            options_launch_at_startup: false,
+            hidden_to_tray: false,
+            force_quit: false,
+            pending_show_window: false,
+            pending_hide_window: false,
+            tray_handle: None,
+            tray_rx: None,
+            last_tray_tip: String::new(),
         }
     }
 }
@@ -365,6 +383,15 @@ impl RustCatchDesktopApp {
             options_max_connections: 8,
             options_network_mode: "system".to_string(),
             options_close_to_tray: true,
+            launch_at_startup: false,
+            options_launch_at_startup: false,
+            hidden_to_tray: false,
+            force_quit: false,
+            pending_show_window: false,
+            pending_hide_window: false,
+            tray_handle: None,
+            tray_rx: None,
+            last_tray_tip: String::new(),
         };
 
         match state_store.load() {
@@ -384,6 +411,7 @@ impl RustCatchDesktopApp {
                 app.proxy_url = persisted.proxy_url.clone();
                 app.default_download_dir = persisted.default_download_dir.clone();
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
+                app.launch_at_startup = persisted.launch_at_startup;
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -435,6 +463,7 @@ impl RustCatchDesktopApp {
             proxy_url: self.proxy_url.clone(),
             default_download_dir: self.default_download_dir.clone(),
             use_system_cjk_font: self.use_system_cjk_font,
+            launch_at_startup: self.launch_at_startup,
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -1022,6 +1051,7 @@ impl RustCatchDesktopApp {
             self.network_mode.clone()
         };
         self.options_close_to_tray = self.close_to_tray;
+        self.options_launch_at_startup = self.launch_at_startup;
     }
 
     pub fn apply_options(
@@ -1033,6 +1063,7 @@ impl RustCatchDesktopApp {
         proxy_url: Option<String>,
         close_to_tray: bool,
         use_system_cjk_font: bool,
+        launch_at_startup: bool,
     ) {
         self.default_download_dir = default_download_dir.and_then(|d| {
             let trimmed = d.trim().to_string();
@@ -1059,19 +1090,61 @@ impl RustCatchDesktopApp {
         });
         self.close_to_tray = close_to_tray;
         self.use_system_cjk_font = use_system_cjk_font;
+        let startup_changed = self.launch_at_startup != launch_at_startup;
+        self.launch_at_startup = launch_at_startup;
+        let mut startup_err: Option<String> = None;
+        if self.state_store.is_some() && startup_changed {
+            if let Err(err) = crate::autostart::apply_windows_autostart(launch_at_startup) {
+                self.log_store.append_daemon("error", "autostart", &err);
+                startup_err = Some(err);
+            }
+        }
         self.sync_options_draft();
         self.persist_state();
-        self.status_message = format!(
-            "设置已保存：连接数={}, 全局限速={}, 模式={}, 生僻字回退={}",
-            self.default_max_connections,
-            if global_rate_limit_bps == 0 {
-                "不限".to_string()
-            } else {
-                crate::theme::format_speed(global_rate_limit_bps)
-            },
-            self.network_mode,
-            if self.use_system_cjk_font { "开" } else { "关" }
-        );
+        if let Some(err) = startup_err {
+            self.status_message = format!("部分设置已保存，但开机自启配置失败: {}", err);
+        } else {
+            self.status_message = format!(
+                "设置已保存：连接数={}, 全局限速={}, 模式={}, 生僻字回退={}, 开机自启={}",
+                self.default_max_connections,
+                if global_rate_limit_bps == 0 {
+                    "不限".to_string()
+                } else {
+                    crate::theme::format_speed(global_rate_limit_bps)
+                },
+                self.network_mode,
+                if self.use_system_cjk_font { "开" } else { "关" },
+                if self.launch_at_startup { "开" } else { "关" }
+            );
+        }
+    }
+
+    pub fn attach_system_tray(&mut self, wake_cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if self.tray_handle.is_some() {
+            return;
+        }
+        match crate::tray::SystemTrayHandle::start(wake_cb) {
+            Ok((handle, rx)) => {
+                self.log_store
+                    .append_daemon("info", "tray", handle.status_note());
+                self.tray_handle = Some(handle);
+                self.tray_rx = Some(rx);
+            }
+            Err(err) => {
+                self.log_store.append_daemon("error", "tray", &err);
+            }
+        }
+    }
+
+    pub fn drain_tray_events(&mut self) -> Vec<crate::tray::TrayEvent> {
+        let Some(ref rx) = self.tray_rx else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        events
     }
 
     pub fn open_selected_task_file(&mut self, reveal: bool) {
