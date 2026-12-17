@@ -308,3 +308,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 v0.3 Phase A 交接文档：[docs/handoff/HANDOFF_V03_PHASE_A.md](docs/handoff/HANDOFF_V03_PHASE_A.md)。
 - 下一动作：交回规划并启动 **v0.3 Phase B**（浏览器扩展 + `rustcatch-nmhost.exe` 真实 Chrome/Edge 嗅探联调）。
 
+## v0.3 Phase B：浏览器扩展与 Native Messaging Core 桥接联调（2026-12-17）
+
+- 提交：`66ec0af`（`nmhost -> Core IPC` 转发 + Chrome/Edge `register-host --install/--uninstall` + MV3 嗅探扩展）、`43a0528`（桥接集成测试改用 `task.show`）、`b88b9fb`（对齐 MV3 `hello` WebCrypto HMAC 至 `rustcatch-hello-v1:...` 冒号格式），分支 `rustcatch/v0.3-roadmap`。
+- 本轮改动：为 `NativeHostSession` 增加 `set_core_forward_dirs()` 与 `handoff.commit`/`task.add` 向 Core IPC `ControlIpcClient` 的真实任务转发及 `com.rustcatch.bridge.json` 动态白名单加载；在 `autostart.rs` 与 CLI `register-host` 补齐 Chrome/Edge `HKCU` 注册表安装/卸载；完善 `extension/{background,popup,video}.js` 4 阶段 WebCrypto 握手、`webRequest` 嗅探与两阶段下载接管；新增 `crates/nmhost/tests/v03_phase_b_bridge.rs`（2 项测试）。
+- CI 实测（Run `49985878294`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **97 passed / 0 failed**（34 个测试二进制，0 warnings）。
+- Windows `.exe` 真机联调：`run_v03b_nmhost_e2e.py` 7/7 全过——`register-host --manifest-out` 成功、`rustcatch-nmhost.exe` 完成 4 阶段 stdio 握手、`handoff.commit` 实测 `forwarded_to_core=True`（`core_task_id=task-1`，44.0 ms）并由原生 HTTP 引擎落盘下载且 `sha256_match=True`、`logs tail` 零凭据泄漏；`node --check` 与 WebCrypto/Python HMAC 对拍字节级一致（真实浏览器交互界面点击加载仍标 `[未验证]`）。
+- 完整 v0.3 Phase B 交接文档：[docs/handoff/HANDOFF_V03_PHASE_B.md](docs/handoff/HANDOFF_V03_PHASE_B.md)。
+- 下一动作：按既定计划启动 **v0.3 Phase C**（可编辑扩展名分类规则 + `runner` 代理路由与一键连通性测试）。
+
