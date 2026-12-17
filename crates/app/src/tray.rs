@@ -122,6 +122,7 @@ mod win_tray {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
+        fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "user32")]
@@ -177,6 +178,14 @@ mod win_tray {
         fn SetWindowLongPtrW(h_wnd: Handle, n_index: i32, dw_new_long: isize) -> isize;
         fn GetWindowLongPtrW(h_wnd: Handle, n_index: i32) -> isize;
         fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
+        fn EnumThreadWindows(
+            dw_thread_id: u32,
+            lpfn: Option<unsafe extern "system" fn(Handle, isize) -> Bool>,
+            l_param: isize,
+        ) -> Bool;
+        fn GetWindowTextW(h_wnd: Handle, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn ShowWindow(h_wnd: Handle, n_cmd_show: i32) -> Bool;
+        fn IsIconic(h_wnd: Handle) -> Bool;
     }
 
     #[link(name = "shell32")]
@@ -511,6 +520,76 @@ mod win_tray {
             self.shutdown();
         }
     }
+
+    struct EnumSearch {
+        expected: String,
+        found_hwnd: usize,
+    }
+
+    unsafe extern "system" fn enum_thread_wnd_cb(hwnd: Handle, l_param: isize) -> Bool {
+        let search = unsafe { &mut *(l_param as *mut EnumSearch) };
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == search.expected {
+                search.found_hwnd = hwnd as usize;
+                return 0;
+            }
+        }
+        1
+    }
+
+    pub fn find_current_thread_window_by_title(expected_title: &str) -> usize {
+        let mut search = EnumSearch {
+            expected: expected_title.to_string(),
+            found_hwnd: 0,
+        };
+        unsafe {
+            let tid = GetCurrentThreadId();
+            let _ = EnumThreadWindows(
+                tid,
+                Some(enum_thread_wnd_cb),
+                (&raw mut search) as isize,
+            );
+        }
+        search.found_hwnd
+    }
+
+    pub fn native_show_and_focus_window(hwnd_raw: usize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = hwnd_raw as Handle;
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    pub fn native_hide_window(hwnd_raw: usize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        const SW_HIDE: i32 = 0;
+        unsafe {
+            let _ = ShowWindow(hwnd_raw as Handle, SW_HIDE);
+        }
+    }
+
+    pub fn native_post_close_window(hwnd_raw: usize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(hwnd_raw as Handle, WM_CLOSE, 0, 0);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -552,9 +631,22 @@ mod win_tray {
 
         pub fn shutdown(&mut self) {}
     }
+
+    pub fn find_current_thread_window_by_title(_expected_title: &str) -> usize {
+        0
+    }
+
+    pub fn native_show_and_focus_window(_hwnd_raw: usize) {}
+
+    pub fn native_hide_window(_hwnd_raw: usize) {}
+
+    pub fn native_post_close_window(_hwnd_raw: usize) {}
 }
 
-pub use win_tray::{SystemTrayHandle, notify_icon_struct_size};
+pub use win_tray::{
+    SystemTrayHandle, find_current_thread_window_by_title, native_hide_window,
+    native_post_close_window, native_show_and_focus_window, notify_icon_struct_size,
+};
 
 /// Helper reserving an unused channel signature check if needed on non-Windows targets.
 pub fn new_empty_tray_receiver() -> Receiver<TrayEvent> {

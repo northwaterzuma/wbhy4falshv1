@@ -1,6 +1,18 @@
 use mdm_app::RustCatchDesktopApp;
+use mdm_app::theme::format_speed;
+use mdm_app::tray::{
+    TrayEvent, find_current_thread_window_by_title, native_hide_window, native_post_close_window,
+    native_show_and_focus_window,
+};
+use mdm_app::ui::AppAction;
+use mdm_ipc::TaskState;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+const MAIN_WINDOW_TITLE: &str = "RustCatch Download Manager";
 
 struct StartupArgs {
     headless: bool,
@@ -37,6 +49,121 @@ fn parse_startup_args() -> StartupArgs {
     out
 }
 
+struct SharedDesktopApp {
+    inner: Arc<Mutex<RustCatchDesktopApp>>,
+    main_hwnd: Arc<AtomicUsize>,
+}
+
+impl eframe::App for SharedDesktopApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.main_hwnd.load(Ordering::Acquire) == 0 {
+            let hwnd = find_current_thread_window_by_title(MAIN_WINDOW_TITLE);
+            if hwnd != 0 {
+                self.main_hwnd.store(hwnd, Ordering::Release);
+            }
+        }
+        let mut guard = self.inner.lock().unwrap();
+        guard.update(ctx, frame);
+    }
+}
+
+fn spawn_background_reactor(
+    shared: Arc<Mutex<RustCatchDesktopApp>>,
+    reactor_rx: mpsc::Receiver<()>,
+    main_hwnd: Arc<AtomicUsize>,
+    egui_ctx: egui::Context,
+) {
+    thread::Builder::new()
+        .name("rustcatch-reactor".to_string())
+        .spawn(move || {
+            while reactor_rx.recv().is_ok() {
+                while reactor_rx.try_recv().is_ok() {}
+
+                let (should_quit, should_show, should_hide) = {
+                    let mut app = shared.lock().unwrap();
+                    app.drain_worker_events();
+                    let ipc_stop = app.drain_ipc_requests();
+
+                    for ev in app.drain_tray_events() {
+                        match ev {
+                            TrayEvent::ShowWindow => {
+                                app.pending_show_window = true;
+                                app.pending_hide_window = false;
+                                app.hidden_to_tray = false;
+                            }
+                            TrayEvent::StartQueue => app.apply_action(AppAction::StartQueue),
+                            TrayEvent::StopQueue => app.apply_action(AppAction::StopQueue),
+                            TrayEvent::Quit => app.force_quit = true,
+                        }
+                    }
+
+                    let (active_count, total_speed) = app.coordinator.tasks.values().fold(
+                        (0usize, 0u64),
+                        |(cnt, spd), task| {
+                            if matches!(
+                                task.state,
+                                TaskState::Running | TaskState::Resolving | TaskState::Finishing
+                            ) {
+                                (cnt + 1, spd.saturating_add(task.speed_bps))
+                            } else {
+                                (cnt, spd)
+                            }
+                        },
+                    );
+                    let tip = if active_count > 0 {
+                        format!(
+                            "RustCatch - 活跃: {} | 速度: {}",
+                            active_count,
+                            format_speed(total_speed)
+                        )
+                    } else {
+                        format!("RustCatch - 就绪 ({} 个任务)", app.coordinator.tasks.len())
+                    };
+                    if tip != app.last_tray_tip {
+                        app.last_tray_tip = tip.clone();
+                        if let Some(ref tray) = app.tray_handle {
+                            tray.update_tooltip(&tip);
+                        }
+                    }
+
+                    let should_quit = ipc_stop || app.force_quit;
+                    let should_show = std::mem::take(&mut app.pending_show_window);
+                    let should_hide = std::mem::take(&mut app.pending_hide_window);
+                    if should_quit {
+                        app.force_quit = true;
+                        app.persist_state();
+                        if let Some(ref mut tray) = app.tray_handle {
+                            tray.shutdown();
+                        }
+                        app.ipc_server = None;
+                    }
+                    (should_quit, should_show, should_hide)
+                };
+
+                let hwnd = main_hwnd.load(Ordering::Acquire);
+                if should_quit {
+                    native_post_close_window(hwnd);
+                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    egui_ctx.request_repaint();
+                    break;
+                }
+                if should_show {
+                    native_show_and_focus_window(hwnd);
+                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    egui_ctx.request_repaint();
+                } else if should_hide {
+                    native_hide_window(hwnd);
+                    egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
+                    egui_ctx.request_repaint();
+                }
+            }
+        })
+        .expect("spawn rustcatch-reactor thread");
+}
+
 fn main() -> eframe::Result<()> {
     let startup = parse_startup_args();
     let data_dir = startup
@@ -57,7 +184,7 @@ fn main() -> eframe::Result<()> {
     let start_minimized = startup.start_minimized;
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("RustCatch Download Manager")
+            .with_title(MAIN_WINDOW_TITLE)
             .with_inner_size([1024.0, 640.0])
             .with_min_inner_size([720.0, 420.0])
             .with_visible(!start_minimized),
@@ -73,10 +200,14 @@ fn main() -> eframe::Result<()> {
             mdm_app::fonts::install_chinese_font_with_option(&cc.egui_ctx, effective_cjk);
             app.fonts_applied_system_cjk = effective_cjk;
             mdm_app::theme::apply_idm_light_theme(&cc.egui_ctx);
+
+            let (reactor_tx, reactor_rx) = mpsc::channel::<()>();
             let wake_ctx = cc.egui_ctx.clone();
             let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let _ = reactor_tx.send(());
                 wake_ctx.request_repaint();
             });
+
             app.worker.set_wake_callback(Arc::clone(&wake_cb));
             app.attach_system_tray(Some(Arc::clone(&wake_cb)));
             app.hidden_to_tray = start_minimized;
@@ -87,7 +218,22 @@ fn main() -> eframe::Result<()> {
                     &format!("Failed to start local control IPC server: {}", err),
                 );
             }
-            Ok(Box::new(app))
+
+            let main_hwnd = Arc::new(AtomicUsize::new(find_current_thread_window_by_title(
+                MAIN_WINDOW_TITLE,
+            )));
+            let shared = Arc::new(Mutex::new(app));
+            spawn_background_reactor(
+                Arc::clone(&shared),
+                reactor_rx,
+                Arc::clone(&main_hwnd),
+                cc.egui_ctx.clone(),
+            );
+
+            Ok(Box::new(SharedDesktopApp {
+                inner: shared,
+                main_hwnd,
+            }))
         }),
     )
 }
