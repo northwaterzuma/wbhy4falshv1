@@ -78,8 +78,8 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`）。
-- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启）。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
+- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
 - `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。
@@ -88,6 +88,7 @@
 ### 7. `network` —— 网络与代理策略
 - `network get`：查看当前网络模式与代理地址。
 - `network set --mode <system|manual|direct> [--proxy <url>]`：切换代理模式（`manual` 必须提供 `--proxy`，严禁失败后静默直连）。
+- `network test [--url <url>] [--mode <system|manual|direct>] [--proxy <url>] [--timeout-ms <N>]`：一键探测代理/直连连通性并返回 HTTP 状态码与往返延迟（默认探测 `https://www.gstatic.com/generate_204`，支持自定义 URL，代理密码自动脱敏且失败绝不回退直连）。
 
 ### 8. `ui` —— 实时界面联动（当 GUI 运行时即时生效）
 - `ui status`：查看当前选中的分类、打开的弹窗、状态栏摘要与托盘隐藏状态（`hidden_to_tray`）。

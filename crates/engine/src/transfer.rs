@@ -26,6 +26,68 @@ use url::Url;
 const MAX_REDIRECTS: usize = 10;
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_CONNECTIVITY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// Normalizes a configured network mode string to `system`, `manual`, or `direct`.
+pub fn normalize_network_mode(mode: &str) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "direct" => "direct".to_string(),
+        "manual" | "proxy" => "manual".to_string(),
+        _ => "system".to_string(),
+    }
+}
+
+/// Masks any embedded credentials inside a proxy URL before logging or displaying.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let has_user = !parsed.username().is_empty();
+        let has_pass = parsed.password().is_some();
+        if has_user || has_pass {
+            let _ = parsed.set_username("***");
+            if has_pass {
+                let _ = parsed.set_password(Some("***"));
+            }
+        }
+        return parsed.to_string();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((_, host_part)) = rest.rsplit_once('@') {
+            return format!("{}://***@{}", scheme, host_part);
+        }
+    }
+    "***".to_string()
+}
+
+fn sanitize_proxy_error_text(err_msg: &str, proxy_url: Option<&str>) -> String {
+    let mut sanitized = err_msg.to_string();
+    if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let masked = redact_proxy_url(raw);
+        sanitized = sanitized.replace(raw, &masked);
+        if let Ok(parsed) = Url::parse(raw) {
+            if let Some(pass) = parsed.password() {
+                if !pass.is_empty() {
+                    sanitized = sanitized.replace(pass, "***");
+                }
+            }
+        }
+    }
+    sanitized
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NetworkTestResult {
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub effective_mode: String,
+    pub redacted_proxy: Option<String>,
+    pub target_url: String,
+    pub error: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpDialogueRecord {
@@ -60,6 +122,7 @@ pub struct TransferConfig {
     pub min_block_bytes: u64,
     pub collision_policy: CollisionPolicy,
     pub extra_headers: BTreeMap<String, String>,
+    pub network_mode: String,
     pub proxy_url: Option<String>,
     pub expected_sha256: Option<String>,
     pub checkpoint_interval_bytes: u64,
@@ -81,9 +144,18 @@ impl TransferConfig {
             min_block_bytes: MIN_WORK_BLOCK_BYTES,
             collision_policy: CollisionPolicy::Rename,
             extra_headers: BTreeMap::new(),
+            network_mode: "system".to_string(),
             proxy_url: None,
             expected_sha256: None,
             checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL_BYTES,
+        }
+    }
+
+    pub fn effective_proxy_url(&self) -> Option<&str> {
+        if matches!(self.network_mode.trim().to_ascii_lowercase().as_str(), "manual" | "proxy") {
+            self.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            None
         }
     }
 }
@@ -140,27 +212,184 @@ fn sanitize_task_token(task_id: &str) -> String {
     }
 }
 
-fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, ErrorDetail> {
+fn build_http_client(
+    network_mode: &str,
+    proxy_url: Option<&str>,
+    connect_timeout: Duration,
+    total_timeout: Option<Duration>,
+) -> Result<reqwest::Client, ErrorDetail> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20));
+        .connect_timeout(connect_timeout);
 
-    if let Some(proxy_raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let proxy = reqwest::Proxy::all(proxy_raw).map_err(|e| ErrorDetail {
-            code: ErrorCode::InvalidRequest,
-            message: format!("Invalid proxy URL '{}': {}", proxy_raw, e),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        builder = builder.proxy(proxy);
+    if let Some(timeout) = total_timeout {
+        builder = builder.timeout(timeout);
+    }
+
+    let mode = normalize_network_mode(network_mode);
+    match mode.as_str() {
+        "direct" => {
+            builder = builder.no_proxy();
+        }
+        "manual" => {
+            let proxy_raw = proxy_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ErrorDetail {
+                    code: ErrorCode::InvalidRequest,
+                    message: "Manual network mode requires a proxy URL".to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                })?;
+            let parsed_proxy = Url::parse(proxy_raw).map_err(|e| ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: format!("Invalid proxy URL '{}': {}", redact_proxy_url(proxy_raw), e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            if !matches!(
+                parsed_proxy.scheme(),
+                "http" | "https" | "socks5" | "socks5h"
+            ) {
+                return Err(ErrorDetail {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!(
+                        "Unsupported proxy scheme '{}' (expected http|https|socks5|socks5h)",
+                        parsed_proxy.scheme()
+                    ),
+                    retryable: false,
+                    retry_after_ms: None,
+                });
+            }
+            // Do NOT call `.no_proxy()` when an explicit proxy is configured; reqwest's `.no_proxy()` clears custom proxies.
+            let proxy = reqwest::Proxy::all(proxy_raw).map_err(|e| ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: format!(
+                    "Invalid proxy URL '{}': {}",
+                    redact_proxy_url(proxy_raw),
+                    sanitize_proxy_error_text(&e.to_string(), Some(proxy_raw))
+                ),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            builder = builder.proxy(proxy);
+        }
+        _ => {}
     }
 
     builder.build().map_err(|e| ErrorDetail {
         code: ErrorCode::InternalError,
-        message: format!("Failed to construct HTTP client: {}", e),
+        message: format!(
+            "Failed to construct HTTP client: {}",
+            sanitize_proxy_error_text(&e.to_string(), proxy_url)
+        ),
         retryable: false,
         retry_after_ms: None,
     })
+}
+
+/// Probes network/proxy reachability against `target_url` with credential redaction and zero silent fallback.
+pub async fn test_network_connectivity(
+    network_mode: &str,
+    proxy_url: Option<&str>,
+    target_url: &str,
+    timeout_ms: u64,
+) -> NetworkTestResult {
+    let effective_mode = normalize_network_mode(network_mode);
+    let cleaned_proxy = if effective_mode == "manual" {
+        proxy_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let redacted_proxy = cleaned_proxy.as_deref().map(redact_proxy_url);
+
+    let trimmed_target = target_url.trim();
+    let display_target = if trimmed_target.is_empty() {
+        DEFAULT_CONNECTIVITY_TEST_URL.to_string()
+    } else {
+        trimmed_target.to_string()
+    };
+    let Ok(parsed_target) = Url::parse(&display_target) else {
+        return NetworkTestResult {
+            ok: false,
+            status_code: None,
+            latency_ms: 0,
+            effective_mode,
+            redacted_proxy,
+            target_url: mdm_ipc::redact_sensitive_url(&display_target),
+            error: Some(format!(
+                "Invalid test URL '{}'",
+                mdm_ipc::redact_sensitive_url(&display_target)
+            )),
+        };
+    };
+    if !matches!(parsed_target.scheme(), "http" | "https") {
+        return NetworkTestResult {
+            ok: false,
+            status_code: None,
+            latency_ms: 0,
+            effective_mode,
+            redacted_proxy,
+            target_url: mdm_ipc::redact_sensitive_url(parsed_target.as_str()),
+            error: Some(format!(
+                "Unsupported URL scheme '{}' (only http/https supported)",
+                parsed_target.scheme()
+            )),
+        };
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(100, 15_000));
+    let safe_target = mdm_ipc::redact_sensitive_url(parsed_target.as_str());
+    let client = match build_http_client(
+        &effective_mode,
+        cleaned_proxy.as_deref(),
+        timeout,
+        Some(timeout),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return NetworkTestResult {
+                ok: false,
+                status_code: None,
+                latency_ms: 0,
+                effective_mode,
+                redacted_proxy,
+                target_url: safe_target,
+                error: Some(sanitize_proxy_error_text(
+                    &err.message,
+                    cleaned_proxy.as_deref(),
+                )),
+            };
+        }
+    };
+
+    let started = Instant::now();
+    match client.get(parsed_target.as_str()).send().await {
+        Ok(resp) => NetworkTestResult {
+            ok: true,
+            status_code: Some(resp.status().as_u16()),
+            latency_ms: started.elapsed().as_millis() as u64,
+            effective_mode,
+            redacted_proxy,
+            target_url: safe_target,
+            error: None,
+        },
+        Err(err) => NetworkTestResult {
+            ok: false,
+            status_code: None,
+            latency_ms: started.elapsed().as_millis() as u64,
+            effective_mode,
+            redacted_proxy,
+            target_url: safe_target,
+            error: Some(sanitize_proxy_error_text(
+                &err.to_string(),
+                cleaned_proxy.as_deref(),
+            )),
+        },
+    }
 }
 
 fn build_request_headers(
@@ -627,7 +856,7 @@ where
     P: Fn(TransferProgress) + Send + Sync + 'static,
     F: Fn(HttpDialogueRecord) + Send + Sync + 'static,
 {
-    let has_proxy = config.proxy_url.is_some();
+    let has_proxy = config.effective_proxy_url().is_some();
     let mut downgraded_single_stream = false;
 
     loop {
@@ -962,7 +1191,7 @@ where
     P: Fn(TransferProgress) + Send + Sync,
     F: Fn(HttpDialogueRecord) + Send + Sync,
 {
-    let has_proxy = config.proxy_url.is_some();
+    let has_proxy = config.effective_proxy_url().is_some();
     let (mut resp, _url, _creds) = send_with_redirects(
         client,
         reqwest::Method::GET,
@@ -1104,8 +1333,13 @@ where
         retry_after_ms: None,
     })?;
 
-    let has_proxy = config.proxy_url.is_some();
-    let client = build_http_client(config.proxy_url.as_deref())?;
+    let has_proxy = config.effective_proxy_url().is_some();
+    let client = build_http_client(
+        &config.network_mode,
+        config.effective_proxy_url(),
+        Duration::from_secs(20),
+        None,
+    )?;
     let on_progress = Arc::new(on_progress);
     let on_dialogue = Arc::new(on_dialogue);
 

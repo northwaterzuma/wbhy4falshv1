@@ -568,23 +568,29 @@ impl RustCatchDesktopApp {
                 let mut rate_kbs = self.options_rate_limit_kbs.clone();
                 let mut net_mode = self.options_network_mode.clone();
                 let mut proxy_input = self.options_proxy_input.clone();
+                let mut proxy_test_url = self.options_proxy_test_url.clone();
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
                 let mut launch_at_startup = self.options_launch_at_startup;
+                let mut rule_drafts = self.options_category_rules.clone();
+                let proxy_testing = self.proxy_test_in_flight;
+                let proxy_status = self.proxy_test_status.clone();
                 let dialogue_dir = self.log_store.site_dialogue_dir();
+                let mut run_proxy_test = false;
+                let mut reset_rules = false;
                 let mut save = false;
                 let mut cancel = false;
 
                 egui::Window::new("选项 (Options)")
                     .open(&mut keep_open)
                     .resizable(false)
-                    .default_width(540.0)
+                    .default_width(580.0)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("默认保存目录");
                             ui.add(
                                 egui::TextEdit::singleline(&mut dir_input)
-                                    .desired_width(360.0),
+                                    .desired_width(390.0),
                             );
                         });
                         ui.horizontal(|ui| {
@@ -609,10 +615,33 @@ impl RustCatchDesktopApp {
                             ui.label("自定义代理地址");
                             ui.add(
                                 egui::TextEdit::singleline(&mut proxy_input)
-                                    .desired_width(330.0)
+                                    .desired_width(370.0)
                                     .hint_text("http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"),
                             );
                         });
+                        ui.horizontal(|ui| {
+                            ui.label("测通目标地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut proxy_test_url)
+                                    .desired_width(275.0),
+                            );
+                            let test_btn = egui::Button::new(if proxy_testing {
+                                "测试中..."
+                            } else {
+                                "测试代理连通性"
+                            });
+                            if ui.add_enabled(!proxy_testing, test_btn).clicked() {
+                                run_proxy_test = true;
+                            }
+                        });
+                        if let Some((ok, msg)) = &proxy_status {
+                            let color = if *ok {
+                                egui::Color32::from_rgb(35, 130, 55)
+                            } else {
+                                egui::Color32::from_rgb(190, 40, 40)
+                            };
+                            ui.colored_label(color, msg);
+                        }
                         ui.checkbox(&mut close_to_tray, "关闭窗口时最小化到托盘");
                         ui.checkbox(
                             &mut launch_at_startup,
@@ -622,6 +651,24 @@ impl RustCatchDesktopApp {
                             &mut use_system_cjk,
                             "启用系统完整中文字体回退（支持生僻汉字，开启后多占约 57 MB 内存）",
                         );
+                        ui.separator();
+                        egui::CollapsingHeader::new("分类扩展名规则 (逗号分隔)")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for &cat in &crate::model::EDITABLE_CATEGORIES {
+                                    let entry = rule_drafts.entry(cat.to_string()).or_default();
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{:<20}", cat));
+                                        ui.add(
+                                            egui::TextEdit::singleline(entry)
+                                                .desired_width(340.0),
+                                        );
+                                    });
+                                }
+                                if ui.button("恢复默认规则").clicked() {
+                                    reset_rules = true;
+                                }
+                            });
                         ui.separator();
                         ui.label(format!("网站对话日志目录: {}", dialogue_dir.display()));
                         ui.separator();
@@ -638,11 +685,24 @@ impl RustCatchDesktopApp {
                 self.options_dir_input = dir_input;
                 self.options_max_connections = (max_conn as u8).clamp(1, 16);
                 self.options_rate_limit_kbs = rate_kbs;
-                self.options_network_mode = net_mode;
-                self.options_proxy_input = proxy_input;
+                self.options_network_mode = net_mode.clone();
+                self.options_proxy_input = proxy_input.clone();
+                self.options_proxy_test_url = proxy_test_url.clone();
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
+                self.options_category_rules = rule_drafts;
+
+                if reset_rules {
+                    self.reset_category_rules_draft_to_default();
+                }
+                if run_proxy_test {
+                    self.trigger_proxy_connectivity_test(
+                        net_mode,
+                        Some(proxy_input),
+                        proxy_test_url,
+                    );
+                }
 
                 if save {
                     let parsed_kbs = self
@@ -655,6 +715,7 @@ impl RustCatchDesktopApp {
                     let max_c = self.options_max_connections;
                     let mode = self.options_network_mode.clone();
                     let proxy = Some(self.options_proxy_input.clone());
+                    self.apply_category_rules_draft();
                     self.apply_options(
                         dir,
                         max_c,

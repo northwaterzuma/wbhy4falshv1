@@ -247,6 +247,8 @@ fn test_concurrent_worker_pool_and_cancel_do_not_deadlock() {
             media_intent: None,
             engine_mode: DownloadEngineMode::Auto,
             max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
         });
     }
     let _ = handle.cancel("task-3");

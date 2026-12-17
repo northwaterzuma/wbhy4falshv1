@@ -3,6 +3,22 @@ use mdm_ipc::{
     TaskSnapshot, TaskState,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const CATEGORY_VIDEO: &str = "视频 (Video)";
+pub const CATEGORY_MUSIC: &str = "音乐 (Music)";
+pub const CATEGORY_COMPRESSED: &str = "压缩包 (Compressed)";
+pub const CATEGORY_PROGRAMS: &str = "程序 (Programs)";
+pub const CATEGORY_DOCUMENTS: &str = "文档 (Documents)";
+pub const CATEGORY_GENERAL: &str = "常规 (General)";
+
+pub const EDITABLE_CATEGORIES: [&str; 5] = [
+    CATEGORY_VIDEO,
+    CATEGORY_MUSIC,
+    CATEGORY_COMPRESSED,
+    CATEGORY_PROGRAMS,
+    CATEGORY_DOCUMENTS,
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
@@ -135,25 +151,162 @@ impl TaskRecord {
     }
 }
 
-pub fn infer_category(file_name: &str, is_media: bool) -> String {
-    if is_media {
-        return "视频 (Video)".to_string();
-    }
-    let ext = file_name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "mp4" | "mkv" | "webm" | "mov" | "avi" | "ts" => "视频 (Video)".to_string(),
-        "mp3" | "m4a" | "flac" | "wav" | "opus" | "ogg" => "音乐 (Music)".to_string(),
-        "zip" | "rar" | "7z" | "tar" | "gz" | "xz" => "压缩包 (Compressed)".to_string(),
-        "exe" | "msi" | "dmg" | "deb" | "rpm" | "appimage" => "程序 (Programs)".to_string(),
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" => {
-            "文档 (Documents)".to_string()
+/// Returns the built-in extension-to-category mapping used when no custom rules exist.
+pub fn default_category_rules() -> BTreeMap<String, Vec<String>> {
+    let mut rules = BTreeMap::new();
+    rules.insert(
+        CATEGORY_VIDEO.to_string(),
+        vec!["mp4", "mkv", "webm", "mov", "avi", "ts"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    );
+    rules.insert(
+        CATEGORY_MUSIC.to_string(),
+        vec!["mp3", "m4a", "flac", "wav", "opus", "ogg"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    );
+    rules.insert(
+        CATEGORY_COMPRESSED.to_string(),
+        vec!["zip", "rar", "7z", "tar", "gz", "xz"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    );
+    rules.insert(
+        CATEGORY_PROGRAMS.to_string(),
+        vec!["exe", "msi", "dmg", "deb", "rpm", "appimage"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    );
+    rules.insert(
+        CATEGORY_DOCUMENTS.to_string(),
+        vec![
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect(),
+    );
+    rules
+}
+
+/// Parses comma/semicolon/whitespace-separated extensions into lowercase normalized tokens without leading dots.
+pub fn normalize_extension_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let cleaned = token.trim().trim_start_matches('.').to_ascii_lowercase();
+        if cleaned.is_empty()
+            || !cleaned
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            continue;
         }
-        _ => "常规 (General)".to_string(),
+        if !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
     }
+    out
+}
+
+pub fn format_extension_list(exts: &[String]) -> String {
+    exts.join(", ")
+}
+
+/// Normalizes persisted or imported rules, ensuring all 5 standard categories exist.
+pub fn normalize_category_rules(
+    input: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    let defaults = default_category_rules();
+    let mut out = BTreeMap::new();
+    for &cat in &EDITABLE_CATEGORIES {
+        if let Some(list) = input.get(cat) {
+            let mut deduped = Vec::new();
+            for ext in list {
+                for normalized in normalize_extension_list(ext) {
+                    if !deduped.contains(&normalized) {
+                        deduped.push(normalized);
+                    }
+                }
+            }
+            out.insert(cat.to_string(), deduped);
+        } else if let Some(def) = defaults.get(cat) {
+            out.insert(cat.to_string(), def.clone());
+        }
+    }
+    for (k, list) in input {
+        if !out.contains_key(k) {
+            let mut deduped = Vec::new();
+            for ext in list {
+                for normalized in normalize_extension_list(ext) {
+                    if !deduped.contains(&normalized) {
+                        deduped.push(normalized);
+                    }
+                }
+            }
+            out.insert(k.clone(), deduped);
+        }
+    }
+    out
+}
+
+/// Resolves short English CLI keys (`video`, `music`, etc.) or full UI category labels.
+pub fn resolve_category_rule_alias(alias: &str) -> Option<&'static str> {
+    let trimmed = alias.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "video" => return Some(CATEGORY_VIDEO),
+        "music" | "audio" => return Some(CATEGORY_MUSIC),
+        "compressed" | "archive" => return Some(CATEGORY_COMPRESSED),
+        "programs" | "program" | "apps" => return Some(CATEGORY_PROGRAMS),
+        "documents" | "document" | "docs" => return Some(CATEGORY_DOCUMENTS),
+        _ => {}
+    }
+    EDITABLE_CATEGORIES
+        .iter()
+        .copied()
+        .find(|&cat| cat == trimmed)
+}
+
+/// Infers task category using custom extension rules (`is_media` always maps to Video).
+pub fn infer_category_with_rules(
+    file_name: &str,
+    is_media: bool,
+    rules: &BTreeMap<String, Vec<String>>,
+) -> String {
+    if is_media {
+        return CATEGORY_VIDEO.to_string();
+    }
+    let Some((_, raw_ext)) = file_name.trim().rsplit_once('.') else {
+        return CATEGORY_GENERAL.to_string();
+    };
+    let ext = raw_ext.to_ascii_lowercase();
+    if ext.is_empty() {
+        return CATEGORY_GENERAL.to_string();
+    }
+    for &cat in &EDITABLE_CATEGORIES {
+        if let Some(exts) = rules.get(cat) {
+            if exts.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+                return cat.to_string();
+            }
+        }
+    }
+    for (cat, exts) in rules {
+        if EDITABLE_CATEGORIES.contains(&cat.as_str()) {
+            continue;
+        }
+        if exts.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+            return cat.clone();
+        }
+    }
+    CATEGORY_GENERAL.to_string()
+}
+
+pub fn infer_category(file_name: &str, is_media: bool) -> String {
+    infer_category_with_rules(file_name, is_media, &default_category_rules())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

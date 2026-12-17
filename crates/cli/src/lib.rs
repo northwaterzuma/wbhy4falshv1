@@ -308,6 +308,17 @@ pub enum NetworkSubcmd {
         #[arg(long)]
         proxy: Option<String>,
     },
+    /// Probe HTTP/proxy connectivity against a target URL
+    Test {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, value_parser = ["system", "manual", "direct"])]
+        mode: Option<String>,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = 5000)]
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -605,14 +616,15 @@ fn format_ipc_response(resp: IpcResponse) -> (i32, serde_json::Value) {
     if resp.ok {
         (0, resp.data.unwrap_or_else(|| serde_json::json!({"ok": true})))
     } else {
-        (
-            resp.exit_code,
-            serde_json::json!({
-                "ok": false,
-                "exit_code": resp.exit_code,
-                "error": resp.error,
-            }),
-        )
+        let mut obj = serde_json::json!({
+            "ok": false,
+            "exit_code": resp.exit_code,
+            "error": resp.error,
+        });
+        if let Some(details) = resp.data {
+            obj["details"] = details;
+        }
+        (resp.exit_code, obj)
     }
 }
 
@@ -1206,6 +1218,20 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             NetworkSubcmd::Set { mode, proxy } => call(
                 "network.set",
                 serde_json::json!({ "mode": mode, "proxy": proxy }),
+            ),
+            NetworkSubcmd::Test {
+                url,
+                mode,
+                proxy,
+                timeout_ms,
+            } => call(
+                "network.test",
+                serde_json::json!({
+                    "url": url,
+                    "mode": mode,
+                    "proxy": proxy,
+                    "timeout_ms": timeout_ms,
+                }),
             ),
         },
         Commands::Ui(u) => match &u.action {

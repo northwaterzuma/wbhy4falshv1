@@ -206,6 +206,7 @@ impl RustCatchDesktopApp {
                 false,
             ),
             "network.set" => (self.ipc_network_set(args), false),
+            "network.test" => (self.ipc_network_test(args), false),
             "ui.status" => (
                 IpcResponse::ok(serde_json::json!({
                     "selected_category": self.selected_category,
@@ -407,6 +408,12 @@ impl RustCatchDesktopApp {
             if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
                 rec.category = cat.to_string();
             }
+        } else if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
+            rec.category = crate::model::infer_category_with_rules(
+                &file_name,
+                rec.media_intent.is_some(),
+                &self.category_rules,
+            );
         }
 
         let start_now = args
@@ -449,6 +456,8 @@ impl RustCatchDesktopApp {
                         media_intent: task.media_intent.clone(),
                         engine_mode,
                         max_connections: max_conns,
+                        network_mode: self.network_mode.clone(),
+                        proxy_url: self.proxy_url.clone(),
                     });
                 }
             }
@@ -456,14 +465,14 @@ impl RustCatchDesktopApp {
         }
         self.persist_state();
 
-        let snap = self
-            .coordinator
-            .tasks
-            .get(&task_id)
-            .map(|t| t.to_snapshot());
+        let (snap, resolved_cat) = match self.coordinator.tasks.get(&task_id) {
+            Some(t) => (Some(t.to_snapshot()), Some(t.category.clone())),
+            None => (None, None),
+        };
         IpcResponse::ok(serde_json::json!({
             "task_id": task_id,
             "engine": routed_engine,
+            "category": resolved_cat,
             "snapshot": snap,
         }))
     }
@@ -633,7 +642,13 @@ impl RustCatchDesktopApp {
             return IpcResponse::err(10, ErrorCode::NotFound, format!("Task not found: {}", task_id));
         };
         if let Some(fname) = args.get("filename").and_then(|v| v.as_str()) {
-            task.output.file_name_hint = fname.trim().to_string();
+            let trimmed = fname.trim().to_string();
+            task.category = crate::model::infer_category_with_rules(
+                &trimmed,
+                task.media_intent.is_some(),
+                &self.category_rules,
+            );
+            task.output.file_name_hint = trimmed;
         }
         if let Some(dir) = args.get("out_dir").and_then(|v| v.as_str()) {
             task.output.directory_ref = Some(dir.trim().to_string());
@@ -839,8 +854,20 @@ impl RustCatchDesktopApp {
             "global_rate_limit_bps": self.worker.global_rate_limit(),
             "use_system_cjk_font": self.use_system_cjk_font,
             "launch_at_startup": self.launch_at_startup,
+            "category_rules": self.category_rules,
         });
         if let Some(key) = args.get("key").and_then(|v| v.as_str()) {
+            if let Some(suffix) = key.strip_prefix("category_rules.") {
+                let Some(canonical) = crate::model::resolve_category_rule_alias(suffix) else {
+                    return IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        format!("Unknown category rule '{}'", suffix),
+                    );
+                };
+                let val = self.category_rules.get(canonical).cloned().unwrap_or_default();
+                return IpcResponse::ok(serde_json::json!({ "key": key, "value": val }));
+            }
             let Some(val) = full.get(key) else {
                 return IpcResponse::err(
                     2,
@@ -918,6 +945,39 @@ impl RustCatchDesktopApp {
                     return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
                 }
             },
+            "category_rules" => {
+                if raw_val.trim().eq_ignore_ascii_case("default") {
+                    self.category_rules = crate::model::default_category_rules();
+                } else {
+                    let Ok(parsed_rules) =
+                        serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(
+                            raw_val,
+                        )
+                    else {
+                        return IpcResponse::err(
+                            2,
+                            ErrorCode::InvalidRequest,
+                            "Expected JSON map or 'default'",
+                        );
+                    };
+                    self.category_rules = crate::model::normalize_category_rules(&parsed_rules);
+                }
+                self.sync_options_draft();
+            }
+            other if other.starts_with("category_rules.") => {
+                let suffix = &other["category_rules.".len()..];
+                let Some(canonical) = crate::model::resolve_category_rule_alias(suffix) else {
+                    return IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        format!("Unknown category rule '{}'", suffix),
+                    );
+                };
+                let exts = crate::model::normalize_extension_list(raw_val);
+                self.category_rules.insert(canonical.to_string(), exts);
+                self.category_rules = crate::model::normalize_category_rules(&self.category_rules);
+                self.sync_options_draft();
+            }
             _ => {
                 return IpcResponse::err(
                     2,
@@ -956,11 +1016,105 @@ impl RustCatchDesktopApp {
         }
         self.network_mode = mode.to_string();
         self.proxy_url = proxy;
+        self.sync_options_draft();
         self.persist_state();
         IpcResponse::ok(serde_json::json!({
             "network_mode": self.network_mode,
             "proxy_url": self.proxy_url,
         }))
+    }
+
+    fn ipc_network_test(&self, args: &serde_json::Value) -> IpcResponse {
+        let mode_raw = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or(self.network_mode.as_str());
+        if !matches!(mode_raw.trim(), "system" | "manual" | "direct" | "proxy") {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Invalid mode: expected system|manual|direct",
+            );
+        }
+        let mode = mdm_engine::normalize_network_mode(mode_raw);
+        let proxy = args
+            .get("proxy")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.proxy_url.clone());
+        if mode == "manual" && proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Manual network mode requires --proxy <url>",
+            );
+        }
+        let target_url = args
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(mdm_engine::DEFAULT_CONNECTIVITY_TEST_URL);
+        let Ok(parsed_url) = url::Url::parse(target_url) else {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                format!("Invalid test URL '{}'", mdm_ipc::redact_sensitive_url(target_url)),
+            );
+        };
+        if !matches!(parsed_url.scheme(), "http" | "https") {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Invalid test URL (only http/https supported)",
+            );
+        }
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5000)
+            .clamp(100, 15_000);
+
+        let result = self.worker.run_network_test_blocking(
+            &mode,
+            proxy.as_deref(),
+            parsed_url.as_str(),
+            timeout_ms,
+        );
+        self.log_store.append_daemon(
+            if result.ok { "info" } else { "error" },
+            "network_test",
+            &format!(
+                "mode={} proxy={} target={} ok={} status={:?} latency_ms={} err={:?}",
+                result.effective_mode,
+                result.redacted_proxy.as_deref().unwrap_or("none"),
+                result.target_url,
+                result.ok,
+                result.status_code,
+                result.latency_ms,
+                result.error
+            ),
+        );
+        let data = serde_json::to_value(&result).unwrap_or_default();
+        if result.ok {
+            IpcResponse::ok(data)
+        } else {
+            IpcResponse {
+                ok: false,
+                exit_code: 10,
+                data: Some(data),
+                error: Some(ErrorDetail {
+                    code: ErrorCode::NetworkError,
+                    message: result
+                        .error
+                        .unwrap_or_else(|| "Network connectivity test failed".to_string()),
+                    retryable: true,
+                    retry_after_ms: None,
+                }),
+            }
+        }
     }
 
     fn ipc_ui_open_dialog(&mut self, args: &serde_json::Value) -> IpcResponse {

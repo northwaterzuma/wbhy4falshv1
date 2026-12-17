@@ -7,7 +7,8 @@
 use crate::process_tree::{ChildWaitOutcome, ManagedChild};
 use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
 use mdm_engine::{
-    SharedRateLimiter, TransferConfig, execute_http_download,
+    NetworkTestResult, SharedRateLimiter, TransferConfig, execute_http_download,
+    normalize_network_mode, redact_proxy_url, test_network_connectivity,
 };
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
 use mdm_tools::{
@@ -90,6 +91,8 @@ pub struct StartRequest {
     pub media_intent: Option<MediaIntent>,
     pub engine_mode: DownloadEngineMode,
     pub max_connections: u8,
+    pub network_mode: String,
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +160,7 @@ pub struct WorkerHandle {
     event_tx: WorkerEventSender,
     rate_limiter: SharedRateLimiter,
     rate_limit_bps: Arc<AtomicU64>,
+    tokio_rt: Arc<tokio::runtime::Runtime>,
 }
 
 impl WorkerHandle {
@@ -204,6 +208,42 @@ impl WorkerHandle {
         if let Ok(mut guard) = self.event_tx.wake_cb.lock() {
             *guard = Some(cb);
         }
+    }
+
+    pub fn run_network_test_blocking(
+        &self,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        target_url: &str,
+        timeout_ms: u64,
+    ) -> NetworkTestResult {
+        self.tokio_rt
+            .block_on(test_network_connectivity(network_mode, proxy_url, target_url, timeout_ms))
+    }
+
+    pub fn spawn_network_test(
+        &self,
+        network_mode: String,
+        proxy_url: Option<String>,
+        target_url: String,
+        timeout_ms: u64,
+    ) -> Receiver<NetworkTestResult> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = test_network_connectivity(
+                &network_mode,
+                proxy_url.as_deref(),
+                &target_url,
+                timeout_ms,
+            )
+            .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
     }
 }
 
@@ -300,6 +340,7 @@ pub fn spawn_worker_with_config(
             event_tx,
             rate_limiter,
             rate_limit_bps,
+            tokio_rt,
         },
         event_rx,
     )
@@ -498,13 +539,21 @@ fn handle_native_http_request(
         request.file_name_hint.clone(),
     );
     cfg.max_connections = request.max_connections.clamp(1, 16);
+    cfg.network_mode = normalize_network_mode(&request.network_mode);
+    cfg.proxy_url = request.proxy_url.clone();
+
+    let net_note = match cfg.effective_proxy_url() {
+        Some(p) => format!("{} ({})", cfg.network_mode, redact_proxy_url(p)),
+        None => cfg.network_mode.clone(),
+    };
 
     log(
         event_tx,
         &request.task_id,
         format!(
-            "启动原生 HTTP 多段引擎 (并发连接={})，保存目录: {}",
+            "启动原生 HTTP 多段引擎 (并发连接={}, 网络={})，保存目录: {}",
             cfg.max_connections,
+            net_note,
             out_dir.display()
         ),
     );
@@ -729,12 +778,20 @@ fn handle_request(
         format!("下载目录: {}", out_dir.display()),
     );
 
+    let ytdlp_proxy = if matches!(
+        normalize_network_mode(&request.network_mode).as_str(),
+        "manual"
+    ) {
+        request.proxy_url.as_deref().unwrap_or("")
+    } else {
+        ""
+    };
     let run_once = |page_url: &str| -> Result<RunOnceOutcome, ErrorDetail> {
         let spec = build_ytdlp_command(
             &ytdlp_bin,
             ffmpeg_bin.parent().unwrap_or(&root),
             &deno_bin,
-            "",
+            ytdlp_proxy,
             format_expr(request.media_intent.as_ref()),
             &output_template(&request, &out_dir),
             page_url,
@@ -1043,6 +1100,8 @@ mod tests {
             media_intent: None,
             engine_mode: DownloadEngineMode::Auto,
             max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
         });
 
         let mut failure = None;
@@ -1084,6 +1143,8 @@ mod tests {
             media_intent: None,
             engine_mode: DownloadEngineMode::Auto,
             max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
         };
         assert_eq!(
             output_template(&request, &resolved),

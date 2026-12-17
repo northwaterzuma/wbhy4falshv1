@@ -1,6 +1,10 @@
 //! IDM Classic Light UI View-Model and egui/eframe Window Bindings (UI-01 .. UI-12).
 
 use crate::control_ipc::{ControlIpcServer, PendingIpcCall};
+use crate::model::{
+    EDITABLE_CATEGORIES, default_category_rules, format_extension_list,
+    infer_category_with_rules, normalize_category_rules, normalize_extension_list,
+};
 use crate::runner::{
     DownloadEngineMode, StartRequest, WorkerEvent, WorkerHandle, select_download_engine,
     spawn_worker_with_config,
@@ -14,6 +18,7 @@ use mdm_ipc::{
     ResponseStatus, SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState, sanitize_file_name,
 };
 use mdm_tools::video::extract_youtube_identity;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -180,6 +185,12 @@ pub struct RustCatchDesktopApp {
     pub tray_handle: Option<crate::tray::SystemTrayHandle>,
     pub tray_rx: Option<Receiver<crate::tray::TrayEvent>>,
     pub last_tray_tip: String,
+    pub category_rules: BTreeMap<String, Vec<String>>,
+    pub options_category_rules: BTreeMap<String, String>,
+    pub options_proxy_test_url: String,
+    pub proxy_test_in_flight: bool,
+    pub proxy_test_status: Option<(bool, String)>,
+    pub proxy_test_rx: Option<Receiver<mdm_engine::NetworkTestResult>>,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -240,6 +251,15 @@ impl Default for RustCatchDesktopApp {
             tray_handle: None,
             tray_rx: None,
             last_tray_tip: String::new(),
+            category_rules: default_category_rules(),
+            options_category_rules: default_category_rules()
+                .into_iter()
+                .map(|(k, v)| (k, format_extension_list(&v)))
+                .collect(),
+            options_proxy_test_url: mdm_engine::DEFAULT_CONNECTIVITY_TEST_URL.to_string(),
+            proxy_test_in_flight: false,
+            proxy_test_status: None,
+            proxy_test_rx: None,
         }
     }
 }
@@ -392,6 +412,15 @@ impl RustCatchDesktopApp {
             tray_handle: None,
             tray_rx: None,
             last_tray_tip: String::new(),
+            category_rules: default_category_rules(),
+            options_category_rules: default_category_rules()
+                .into_iter()
+                .map(|(k, v)| (k, format_extension_list(&v)))
+                .collect(),
+            options_proxy_test_url: mdm_engine::DEFAULT_CONNECTIVITY_TEST_URL.to_string(),
+            proxy_test_in_flight: false,
+            proxy_test_status: None,
+            proxy_test_rx: None,
         };
 
         match state_store.load() {
@@ -412,6 +441,7 @@ impl RustCatchDesktopApp {
                 app.default_download_dir = persisted.default_download_dir.clone();
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
                 app.launch_at_startup = persisted.launch_at_startup;
+                app.category_rules = normalize_category_rules(&persisted.category_rules);
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -464,6 +494,7 @@ impl RustCatchDesktopApp {
             default_download_dir: self.default_download_dir.clone(),
             use_system_cjk_font: self.use_system_cjk_font,
             launch_at_startup: self.launch_at_startup,
+            category_rules: self.category_rules.clone(),
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -523,6 +554,8 @@ impl RustCatchDesktopApp {
             media_intent: task.media_intent.clone(),
             engine_mode: DownloadEngineMode::Auto,
             max_connections: self.default_max_connections.clamp(1, 16),
+            network_mode: self.network_mode.clone(),
+            proxy_url: self.proxy_url.clone(),
         });
         self.push_log(LogLevel::Info, task_id, "已提交下载任务到后台 worker");
         true
@@ -531,6 +564,35 @@ impl RustCatchDesktopApp {
     pub fn drain_worker_events(&mut self) {
         while let Ok(event) = self.worker_events.try_recv() {
             self.record_worker_event(event);
+        }
+        let finished_probe = self
+            .proxy_test_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = finished_probe {
+            self.proxy_test_in_flight = false;
+            self.proxy_test_rx = None;
+            let summary = if res.ok {
+                format!(
+                    "连通成功: HTTP {} ({} ms) [{}]",
+                    res.status_code.unwrap_or(0),
+                    res.latency_ms,
+                    res.effective_mode
+                )
+            } else {
+                format!(
+                    "连通失败 ({} ms) [{}]: {}",
+                    res.latency_ms,
+                    res.effective_mode,
+                    res.error.as_deref().unwrap_or("未知网络错误")
+                )
+            };
+            self.log_store.append_daemon(
+                if res.ok { "info" } else { "error" },
+                "network_test",
+                &summary,
+            );
+            self.proxy_test_status = Some((res.ok, summary));
         }
     }
 
@@ -706,13 +768,10 @@ impl RustCatchDesktopApp {
         self.add_url_input = trimmed.to_string();
         self.pending_task_id = None;
         self.pending_url = trimmed.to_string();
+        self.pending_category =
+            infer_category_with_rules(&file_name, identity.is_some(), &self.category_rules);
         self.pending_file_name = file_name;
         self.pending_directory = default_download_directory();
-        self.pending_category = if identity.is_some() {
-            "视频 (Video)".to_string()
-        } else {
-            "所有下载 (All Downloads)".to_string()
-        };
         self.pending_queue_id = "main".to_string();
         self.pending_media_id = identity.map(|(_, media_id)| media_id);
         self.pending_start_now = true;
@@ -746,6 +805,11 @@ impl RustCatchDesktopApp {
             task.output.file_name_hint = self.pending_file_name.clone();
             task.output.directory_ref = directory_ref;
             task.output.queue_id = Some(self.pending_queue_id.clone());
+            task.category = infer_category_with_rules(
+                &self.pending_file_name,
+                task.media_intent.is_some(),
+                &self.category_rules,
+            );
             task.revision += 1;
             self.status_message = format!("下载信息已保存: {}", task_id);
             self.open_dialog = None;
@@ -806,6 +870,13 @@ impl RustCatchDesktopApp {
             return false;
         }
         let task_id = response.task_id.unwrap_or_default();
+        if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
+            rec.category = infer_category_with_rules(
+                &self.pending_file_name,
+                rec.media_intent.is_some(),
+                &self.category_rules,
+            );
+        }
         self.selected_task_ids = vec![task_id.clone()];
         self.last_task_id = Some(task_id.clone());
         self.push_log(
@@ -1052,6 +1123,60 @@ impl RustCatchDesktopApp {
         };
         self.options_close_to_tray = self.close_to_tray;
         self.options_launch_at_startup = self.launch_at_startup;
+        let normalized = normalize_category_rules(&self.category_rules);
+        self.options_category_rules = EDITABLE_CATEGORIES
+            .iter()
+            .map(|&cat| {
+                let list = normalized.get(cat).map(Vec::as_slice).unwrap_or(&[]);
+                (cat.to_string(), format_extension_list(list))
+            })
+            .collect();
+    }
+
+    pub fn apply_category_rules_draft(&mut self) {
+        let mut updated = BTreeMap::new();
+        for &cat in &EDITABLE_CATEGORIES {
+            let raw = self
+                .options_category_rules
+                .get(cat)
+                .map(String::as_str)
+                .unwrap_or("");
+            updated.insert(cat.to_string(), normalize_extension_list(raw));
+        }
+        self.category_rules = normalize_category_rules(&updated);
+    }
+
+    pub fn reset_category_rules_draft_to_default(&mut self) {
+        let defaults = default_category_rules();
+        for &cat in &EDITABLE_CATEGORIES {
+            let list = defaults.get(cat).map(Vec::as_slice).unwrap_or(&[]);
+            self.options_category_rules
+                .insert(cat.to_string(), format_extension_list(list));
+        }
+    }
+
+    pub fn trigger_proxy_connectivity_test(
+        &mut self,
+        mode: String,
+        proxy_url: Option<String>,
+        target_url: String,
+    ) {
+        self.proxy_test_in_flight = true;
+        self.proxy_test_status = Some((true, "正在测试连通性...".to_string()));
+        let cleaned_proxy = proxy_url
+            .map(|p| p.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cleaned_target = if target_url.trim().is_empty() {
+            mdm_engine::DEFAULT_CONNECTIVITY_TEST_URL.to_string()
+        } else {
+            target_url.trim().to_string()
+        };
+        self.proxy_test_rx = Some(self.worker.spawn_network_test(
+            mode,
+            cleaned_proxy,
+            cleaned_target,
+            5000,
+        ));
     }
 
     pub fn apply_options(
