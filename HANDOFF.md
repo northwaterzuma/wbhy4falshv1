@@ -291,3 +291,11 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 Phase 4 交接文档：[docs/handoff/HANDOFF_PHASE_4.md](docs/handoff/HANDOFF_PHASE_4.md)。
 - 下一动作：交回规划模型进行双视角终审并向用户呈现最终四项汇报。
 
+## v0.2.0 正式合并与 Release 发布（2026-12-17）
+
+- 分支与标签：`rustcatch/v0.2-chief-upgrade` 已快进合并至 `main`（`b01e207f8671284416a8e18801001b054d4c6d7f`），已发布正式版标签 [`v0.2.0`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.2.0)。
+- 本轮封板改动：增加 `Options` 勾选框 + `config get/set use_system_cjk_font` + 运行时字体热切换（默认关，`~112 MB`）；加固 `.github/workflows/release.yml` 为固定版本媒体组件（`yt-dlp 2026.12.12`、`deno v2.9.9`、`ffmpeg n9.1`）强制官方 SHA-256 校验与打包后 `doctor --verify-components` 冒烟门禁。
+- CI 与 Release 实测：`main` Run `49976554438` 4/4 `success`（Win/Ubuntu/macOS 均 91/91 通过、0 warnings）；Release Run `49977591265` 成功生成 212.8 MB 便携包，本机解压实测 `doctor --verify-components` 返回 `resolved_verified`、`use_system_cjk_font` 往返正常、GUI 1.5s 存活内存 `112.02 MB` 且 `CLEAN_EXIT_CODE=0`。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V020_RELEASE.md](docs/handoff/HANDOFF_V020_RELEASE.md)。
+- 下一动作：按既定 v0.3 优先级推进：Phase A（Windows 系统托盘常驻与开机自启）-> Phase B（浏览器扩展 + `nmhost` 真实嗅探联调）-> Phase C（`Options` 扩展名分类规则与代理一键测通）。
+
