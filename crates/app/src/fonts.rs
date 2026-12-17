@@ -1,7 +1,8 @@
 //! 中文字体加载：egui 默认字体（Hack / Ubuntu-Light）不含 CJK 字形。
-//! - Proportional 族以打包的 Noto Sans SC 子集为首选，辅以本机安全系统 CJK 回退与默认西文字体。
+//! - Proportional 族以打包的 Noto Sans SC 子集为首选，保留默认西文字体做兜底。
 //! - Monospace 族保留 egui 原生等宽字体（Hack）在第 0 位，确保速度/大小/百分比数字水平不抖动，
-//!   并将 Noto Sans SC（及系统 CJK 回退）放在后方承接中文字符。
+//!   并将 Noto Sans SC 放在后方承接中文字符。
+//! - 仅在环境变量 `RUSTCATCH_SYSTEM_CJK_FONT=1` 时按需加载系统完整 CJK 字体（避免默认多占 ~57 MB 内存）。
 
 use eframe::egui::{FontData, FontDefinitions, FontFamily};
 use std::path::Path;
@@ -74,6 +75,10 @@ pub fn build_font_definitions(load_system_fallback: bool) -> FontDefinitions {
 }
 
 /// 安装 IDM 浅色界面字体配置（Proportional 中文优先 + Monospace 等宽数字对齐）。
+/// 默认仅使用内嵌轻量字集，设置 `RUSTCATCH_SYSTEM_CJK_FONT=1` 可启用系统生僻字回退。
 pub fn install_chinese_font(ctx: &eframe::egui::Context) {
-    ctx.set_fonts(build_font_definitions(true));
+    let load_system = std::env::var("RUSTCATCH_SYSTEM_CJK_FONT")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    ctx.set_fonts(build_font_definitions(load_system));
 }
