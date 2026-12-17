@@ -9,7 +9,7 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub fn default_stdio_Read_add_control() -> Self {
+    pub fn default_stdio_read_add_control() -> Self {
         Self {
             caller: CallerScope {
                 os_user: "local-mcp-user".to_string(),

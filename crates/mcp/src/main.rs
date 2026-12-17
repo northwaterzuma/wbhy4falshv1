@@ -3,7 +3,7 @@ use rustcatch_mcp::McpServer;
 use std::io::{self, BufRead, Write};
 
 fn main() -> io::Result<()> {
-    let server = McpServer::default_stdio_Read_add_control();
+    let server = McpServer::default_stdio_read_add_control();
     let mut coordinator = TaskCoordinator::new();
     let stdin = io::stdin();
     let mut stdout = io::stdout();

@@ -11,7 +11,6 @@ pub mod sync;
 pub mod task_coordinator;
 pub mod ui;
 
-pub use app::*;
 pub use batch::*;
 pub use capture::*;
 pub use grabber::*;
