@@ -343,3 +343,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 P5-T03 交接文档：[docs/handoff/HANDOFF_P5_T03.md](docs/handoff/HANDOFF_P5_T03.md)。
 - 下一动作：交回规划并启动 **P5-T02**（站点抓取 Site Grabber 四步向导与引擎 + 周期同步）。
 
+## P5-T02：静态 HTML 站点抓取四步向导与周期同步（2026-12-17）
+
+- 提交：`2ec0c6f`（`site_grabber.rs` BFS 静态爬站引擎 + `sync_runner.rs` 周期同步执行器 + 四步向导/同步 UI + CLI/IPC/持久化 + 端到端测试），分支 `rustcatch/p5-full-parity`。
+- 本轮改动：实现阻断 `169.254.*`/`file://` 的静态 HTML 站点抓取器（支持深度/页数/总字节/扩展名限流及离线相对路径改写）；实现 `HEAD` 强校验比对、暂存防损、`.prev.bak` / `.conflict.bak` 冲突保全及 404 不删本地的周期同步引擎；替换 `SiteGrabber` 占位为四步向导，扩展 `QueueScheduler`、CLI `grabber`/`sync` 与 [agent.md](agent.md) 并新增 2 项集成测试。
+- CI 实测（Run `50032790050`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **107 passed / 0 failed**（37 个测试二进制，0 warnings）。
+- Windows `.exe` 真机实测：`run_p5_t02_exe_e2e.py` 5/5 全过——`grabber run --depth 1` 抓 2 页存 3 文件并重写离线相对路径；`sync` 5 阶段（初下 -> 未变跳过 -> `.prev.bak` 更新 -> `.conflict.bak` 保全本地 -> 404 保全本地）全过；`rustcatch.exe --start-minimized` 空闲内存 **`112.29 MB`**、`ui open-dialog grabber` 正常、`CLEAN_EXIT_CODE=0`。
+- 完整 P5-T02 交接文档：[docs/handoff/HANDOFF_P5_T02.md](docs/handoff/HANDOFF_P5_T02.md)。
+- 下一动作：交回规划并启动 **P5-T01**（FTP/FTPS 协议接入与高级认证）。
+
