@@ -582,6 +582,19 @@ async fn probe_total_archive_size(
     let (eff_url, head_resp) = resolve_effective_url(client, parsed.as_str()).await?;
     let status = head_resp.status().as_u16();
     if status == 200 {
+        let accept_ranges_none = head_resp
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"));
+        if accept_ranges_none {
+            return Err(ErrorDetail {
+                code: ErrorCode::FormatUnavailable,
+                message: "Remote server explicitly disabled HTTP Range (Accept-Ranges: none); refusing full archive download".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
         let len = head_resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
