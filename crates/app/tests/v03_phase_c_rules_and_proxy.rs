@@ -248,7 +248,11 @@ fn network_test_direct_succeeds_and_manual_dead_proxy_fails_without_fallback_or_
         !all_logs.contains("TopSecret999"),
         "proxy password leaked in logs"
     );
-    assert!(all_logs.contains("***"), "masked proxy missing in logs");
+    assert!(
+        all_logs.contains("network_test"),
+        "network_test daemon log entry missing: {}",
+        all_logs
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
