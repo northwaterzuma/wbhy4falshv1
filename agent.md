@@ -82,8 +82,8 @@
 - `queue stop`：暂停所有活跃任务。
 
 ### 5. `config` —— 持久化配置读写
-- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
-- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `ytdlp_cookies_file`, `global_rate_limit_bps`, `use_system_cjk_font`, `launch_at_startup`, `category_rules` 及 `category_rules.<video|music|compressed|programs|documents>`）。
+- `config set <key> <value>`：修改并立即持久化配置（例如 `config set use_system_cjk_font true` 开启系统生僻字回退，`config set launch_at_startup true` 配置 Windows 开机自启，`config set ytdlp_cookies_file "C:\cookies.txt"` 或 `clear` 配置/清除媒体 Cookies，`config set category_rules.compressed "zip,rar,7z,iso"` 修改压缩包后缀规则，`config set category_rules default` 恢复默认分类规则）。
 
 ### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
 - `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。
@@ -149,6 +149,7 @@
    - `event`：`http_request` / `redirect` / `http_response` / `range_reject` / `ytdlp_stdout` / `ytdlp_stderr` / `error`
    - `status_code` + `resp_headers_redacted`：
      - `401` / `403`：防盗链、Referer 缺失或登录态过期，提示用户在浏览器完成授权或重新抓取；
+     - `IpBlocked` / `BotBlocked`：YouTube/媒体接口返回 `403` 拦截页或人机验证（如仅剩缩略图且提示 `Only images are available`），切换干净代理节点或通过 `config set ytdlp_cookies_file <cookies.txt>` 配置登录态 Cookies 后 `task retry`；
      - `429` / `503`：限流，建议通过 `limit set --global-bps` 降速或等待 `Retry-After` 后 `task retry`；
      - `range_reject` / `ResourceChanged`：断点期间远端 `ETag` 或文件长度已变化，不能续传旧 `.part`，需重建任务重下；
      - `ToolUnavailable`：运行 `rustcatch-cli doctor --verify-components --json` 检查打包的 `yt-dlp/deno/ffmpeg` 是否齐全。

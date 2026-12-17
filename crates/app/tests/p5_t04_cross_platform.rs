@@ -139,3 +139,43 @@ fn doctor_reports_truthful_platform_capabilities_and_autostart_guard() {
     assert_eq!(data["platform"]["tray_supported"], cfg!(windows));
     assert_eq!(data["platform"]["credential_redaction"], true);
 }
+
+#[test]
+fn ytdlp_cookies_file_config_persists_and_clears() {
+    let dir = temp_dir("rustcatch-cookies-cfg");
+    let logs = dir.join("logs");
+    let cookies_path = dir.join("cookies.txt");
+    std::fs::write(&cookies_path, "# Netscape HTTP Cookie File\n").unwrap();
+
+    {
+        let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), logs.clone());
+        let (set_resp, _) = app.handle_ipc_request(&ipc_req(
+            "config.set",
+            serde_json::json!({
+                "key": "ytdlp_cookies_file",
+                "value": cookies_path.to_string_lossy(),
+            }),
+        ));
+        assert!(set_resp.ok);
+    }
+
+    {
+        let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), logs);
+        let (get_resp, _) = app.handle_ipc_request(&ipc_req(
+            "config.get",
+            serde_json::json!({ "key": "ytdlp_cookies_file" }),
+        ));
+        assert!(get_resp.ok);
+        assert_eq!(
+            get_resp.data.unwrap()["value"],
+            serde_json::json!(cookies_path.to_string_lossy())
+        );
+
+        let (clear_resp, _) = app.handle_ipc_request(&ipc_req(
+            "config.set",
+            serde_json::json!({ "key": "ytdlp_cookies_file", "value": "clear" }),
+        ));
+        assert!(clear_resp.ok);
+        assert_eq!(app.ytdlp_cookies_file, None);
+    }
+}

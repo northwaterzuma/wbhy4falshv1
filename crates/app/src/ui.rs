@@ -178,6 +178,8 @@ pub struct RustCatchDesktopApp {
     pub options_dir_input: String,
     pub options_rate_limit_kbs: String,
     pub options_proxy_input: String,
+    pub ytdlp_cookies_file: Option<String>,
+    pub options_ytdlp_cookies_file: String,
     pub use_system_cjk_font: bool,
     pub fonts_applied_system_cjk: bool,
     pub options_use_system_cjk_font: bool,
@@ -280,6 +282,8 @@ impl Default for RustCatchDesktopApp {
             options_dir_input: default_download_directory(),
             options_rate_limit_kbs: "0".to_string(),
             options_proxy_input: String::new(),
+            ytdlp_cookies_file: None,
+            options_ytdlp_cookies_file: String::new(),
             use_system_cjk_font: false,
             fonts_applied_system_cjk: false,
             options_use_system_cjk_font: false,
@@ -477,6 +481,8 @@ impl RustCatchDesktopApp {
             options_dir_input: default_download_directory(),
             options_rate_limit_kbs: "0".to_string(),
             options_proxy_input: String::new(),
+            ytdlp_cookies_file: None,
+            options_ytdlp_cookies_file: String::new(),
             use_system_cjk_font: false,
             fonts_applied_system_cjk: false,
             options_use_system_cjk_font: false,
@@ -554,6 +560,7 @@ impl RustCatchDesktopApp {
                 app.default_max_connections = persisted.default_max_connections.clamp(1, 16);
                 app.network_mode = persisted.network_mode.clone();
                 app.proxy_url = persisted.proxy_url.clone();
+                app.ytdlp_cookies_file = persisted.ytdlp_cookies_file.clone();
                 app.default_download_dir = persisted.default_download_dir.clone();
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
                 app.launch_at_startup = persisted.launch_at_startup;
@@ -612,6 +619,7 @@ impl RustCatchDesktopApp {
             default_max_connections: self.default_max_connections,
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
+            ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
             default_download_dir: self.default_download_dir.clone(),
             use_system_cjk_font: self.use_system_cjk_font,
             launch_at_startup: self.launch_at_startup,
@@ -680,6 +688,7 @@ impl RustCatchDesktopApp {
             max_connections: self.default_max_connections.clamp(1, 16),
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
+            ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
         });
         self.push_log(LogLevel::Info, task_id, "已提交下载任务到后台 worker");
         true
@@ -1382,6 +1391,7 @@ impl RustCatchDesktopApp {
         let kbps = self.worker.global_rate_limit() / 1024;
         self.options_rate_limit_kbs = kbps.to_string();
         self.options_proxy_input = self.proxy_url.clone().unwrap_or_default();
+        self.options_ytdlp_cookies_file = self.ytdlp_cookies_file.clone().unwrap_or_default();
         self.options_use_system_cjk_font = self.use_system_cjk_font;
         self.options_max_connections = self.default_max_connections.clamp(1, 16);
         self.options_network_mode = if self.network_mode == "proxy" {
@@ -1736,6 +1746,19 @@ impl RustCatchDesktopApp {
                 if self.launch_at_startup { "开" } else { "关" }
             );
         }
+    }
+
+    pub fn set_ytdlp_cookies_file(&mut self, raw: Option<String>) {
+        self.ytdlp_cookies_file = raw.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.options_ytdlp_cookies_file = self.ytdlp_cookies_file.clone().unwrap_or_default();
+        self.persist_state();
     }
 
     pub fn attach_system_tray(&mut self, wake_cb: Option<Arc<dyn Fn() + Send + Sync>>) {

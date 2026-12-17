@@ -154,6 +154,79 @@ fn test_ytdlp_command_rejects_unsafe_page_url() {
     }
 }
 
+#[test]
+fn test_ytdlp_command_options_proxy_modes_and_cookies() {
+    use mdm_tools::{YtdlpCommandOptions, build_ytdlp_command_with_options};
+
+    // direct: explicit `--proxy ""`
+    let direct = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: Some(""),
+            cookies_file: None,
+        },
+        "bv*+ba/b",
+        "%(id)s.%(ext)s",
+        "https://www.youtube.com/watch?v=abc123",
+        4,
+    )
+    .unwrap();
+    let idx = direct.args.iter().position(|a| a == "--proxy").unwrap();
+    assert_eq!(direct.args[idx + 1], "");
+
+    // system: omit `--proxy` so OS/env proxy applies
+    let system = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: None,
+            cookies_file: None,
+        },
+        "bv*+ba/b",
+        "%(id)s.%(ext)s",
+        "https://www.youtube.com/watch?v=abc123",
+        4,
+    )
+    .unwrap();
+    assert!(!system.args.contains(&"--proxy".to_string()));
+
+    // cookies file valid vs leading dash injection
+    let cookies = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: Some("http://127.0.0.1:7897"),
+            cookies_file: Some(Path::new("C:/Users/admin/cookies.txt")),
+        },
+        "bv*+ba/b",
+        "%(id)s.%(ext)s",
+        "https://www.youtube.com/watch?v=abc123",
+        4,
+    )
+    .unwrap();
+    let cidx = cookies.args.iter().position(|a| a == "--cookies").unwrap();
+    assert_eq!(cookies.args[cidx + 1], "C:/Users/admin/cookies.txt");
+
+    let bad_cookies = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: None,
+            cookies_file: Some(Path::new("--exec=calc")),
+        },
+        "bv*+ba/b",
+        "%(id)s.%(ext)s",
+        "https://www.youtube.com/watch?v=abc123",
+        4,
+    );
+    assert!(bad_cookies.is_err());
+}
+
 // ---------- TEST-07A: YouTube identity normalization ----------
 
 #[test]

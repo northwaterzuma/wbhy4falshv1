@@ -496,6 +496,7 @@ impl RustCatchDesktopApp {
                         max_connections: max_conns,
                         network_mode: self.network_mode.clone(),
                         proxy_url: self.proxy_url.clone(),
+                        ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
                     });
                 }
             }
@@ -889,6 +890,7 @@ impl RustCatchDesktopApp {
             "default_max_connections": self.default_max_connections,
             "network_mode": self.network_mode,
             "proxy_url": self.proxy_url,
+            "ytdlp_cookies_file": self.ytdlp_cookies_file,
             "global_rate_limit_bps": self.worker.global_rate_limit(),
             "use_system_cjk_font": self.use_system_cjk_font,
             "launch_at_startup": self.launch_at_startup,
@@ -964,6 +966,19 @@ impl RustCatchDesktopApp {
                 } else {
                     Some(raw_val.trim().to_string())
                 };
+            }
+            "ytdlp_cookies_file" => {
+                let cleaned = raw_val.trim();
+                self.ytdlp_cookies_file = if cleaned.is_empty()
+                    || cleaned.eq_ignore_ascii_case("clear")
+                    || cleaned.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(cleaned.to_string())
+                };
+                self.options_ytdlp_cookies_file =
+                    self.ytdlp_cookies_file.clone().unwrap_or_default();
             }
             "use_system_cjk_font" => match raw_val.parse::<bool>() {
                 Ok(b) => self.use_system_cjk_font = b,

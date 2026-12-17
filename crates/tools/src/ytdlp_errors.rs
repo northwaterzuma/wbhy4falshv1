@@ -58,7 +58,11 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         YtDlpErrorCategory::RateLimited
     } else if lower.contains("not available in your country") || lower.contains("geo-restricted") || lower.contains("uploader has not made this video available") {
         YtDlpErrorCategory::GeoBlocked
-    } else if lower.contains("your ip is being blocked") || lower.contains("ip address has been blocked") {
+    } else if lower.contains("your ip is being blocked")
+        || lower.contains("ip address has been blocked")
+        || (lower.contains("unable to download api page") && lower.contains("http error 403"))
+        || (lower.contains("only images are available") && lower.contains("403"))
+    {
         YtDlpErrorCategory::IpBlocked
     } else if lower.contains("cookies are no longer valid") || lower.contains("http error 401") || lower.contains("session expired") {
         YtDlpErrorCategory::AuthRejected
@@ -82,9 +86,19 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         None
     };
 
+    let message = match category {
+        YtDlpErrorCategory::IpBlocked => {
+            "当前代理/出口 IP 被目标站点接口 HTTP 403 风控拦截（仅返回缩略图或拒绝访问）；请切换干净代理节点，或在选项中配置登录态 cookies.txt 后重试".to_string()
+        }
+        YtDlpErrorCategory::BotBlocked => {
+            "目标站点触发人机验证或登录校验（PO Token / BotGuard）；请切换干净代理节点或在选项中配置登录态 cookies.txt 后重试".to_string()
+        }
+        _ => format!("Media pipeline classified error as {:?}", category),
+    };
+
     let detail = ErrorDetail {
         code: category.to_error_code(),
-        message: format!("Media pipeline classified error as {:?}", category),
+        message,
         retryable: category.is_retryable(),
         retry_after_ms,
     };

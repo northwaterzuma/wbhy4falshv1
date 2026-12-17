@@ -594,6 +594,7 @@ impl RustCatchDesktopApp {
                 let mut net_mode = self.options_network_mode.clone();
                 let mut proxy_input = self.options_proxy_input.clone();
                 let mut proxy_test_url = self.options_proxy_test_url.clone();
+                let mut cookies_input = self.options_ytdlp_cookies_file.clone();
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
                 let mut launch_at_startup = self.options_launch_at_startup;
@@ -680,6 +681,14 @@ impl RustCatchDesktopApp {
                             &mut use_system_cjk,
                             "启用系统完整中文字体回退（支持生僻汉字，开启后多占约 57 MB 内存）",
                         );
+                        ui.horizontal(|ui| {
+                            ui.label("媒体 Cookies 文件 (cookies.txt，可选)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cookies_input)
+                                    .hint_text("留空不启用；YouTube 403/人机验证时可填 Netscape cookies.txt 路径")
+                                    .desired_width(305.0),
+                            );
+                        });
                         ui.separator();
                         egui::CollapsingHeader::new("分类扩展名规则 (逗号分隔)")
                             .default_open(true)
@@ -734,6 +743,7 @@ impl RustCatchDesktopApp {
                 self.options_network_mode = net_mode.clone();
                 self.options_proxy_input = proxy_input.clone();
                 self.options_proxy_test_url = proxy_test_url.clone();
+                self.options_ytdlp_cookies_file = cookies_input;
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
@@ -767,6 +777,7 @@ impl RustCatchDesktopApp {
                     let proxy = Some(self.options_proxy_input.clone());
                     self.apply_category_rules_draft();
                     self.apply_completion_action_draft();
+                    self.set_ytdlp_cookies_file(Some(self.options_ytdlp_cookies_file.clone()));
                     self.apply_options(
                         dir,
                         max_c,

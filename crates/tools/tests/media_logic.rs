@@ -88,6 +88,19 @@ fn test_rate_limited_has_retry_after() {
     assert_eq!(detail.retry_after_ms, Some(60_000));
 }
 
+#[test]
+fn test_youtube_api_403_only_images_classifies_as_ip_blocked() {
+    let real_stderr = "\
+WARNING: [youtube] zEYbS2DuGQ4: Unable to download API page: HTTP Error 403: Forbidden (caused by <HTTPError 403: Forbidden>)
+WARNING: Only images are available for download. use --list-formats to see them
+ERROR: [youtube] zEYbS2DuGQ4: Requested format is not available. Use --list-formats for a list of available formats";
+    let (cat, detail) = classify_ytdlp_stderr(real_stderr);
+    assert_eq!(cat, YtDlpErrorCategory::IpBlocked);
+    assert_eq!(detail.code, mdm_ipc::ErrorCode::IpBlocked);
+    assert!(detail.message.contains("403"));
+    assert!(detail.message.contains("cookies.txt"));
+}
+
 // ---------- TEST-07D: format selection ----------
 
 #[test]

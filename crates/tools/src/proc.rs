@@ -12,12 +12,22 @@ pub struct ControlledCommandSpec {
     pub clean_env: Vec<(String, String)>,
 }
 
-/// Constructs a hardened `yt-dlp` argv invocation bound to a verified component set and local relay.
-pub fn build_ytdlp_command(
+#[derive(Debug, Clone, Default)]
+pub struct YtdlpCommandOptions<'a> {
+    /// `None` lets yt-dlp follow OS/env system proxy; `Some("")` forces direct (`--proxy ""`);
+    /// `Some(url)` enforces explicit proxy.
+    pub proxy_arg: Option<&'a str>,
+    /// Optional Netscape `cookies.txt` file passed via `--cookies <path>`.
+    pub cookies_file: Option<&'a Path>,
+}
+
+/// Constructs a hardened `yt-dlp` argv invocation bound to a verified component set and explicit proxy/cookie options.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ytdlp_command_with_options(
     ytdlp_bin: &Path,
     ffmpeg_dir: &Path,
     deno_bin: &Path,
-    local_relay_proxy_url: &str,
+    options: YtdlpCommandOptions<'_>,
     format_expr: &str,
     output_template: &str,
     page_url: &str,
@@ -46,9 +56,25 @@ pub fn build_ytdlp_command(
         "--ffmpeg-location".to_string(),
         ffmpeg_dir.to_string_lossy().to_string(),
     ];
-    if !local_relay_proxy_url.trim().is_empty() {
+    if let Some(proxy_val) = options.proxy_arg {
         args.push("--proxy".to_string());
-        args.push(local_relay_proxy_url.to_string());
+        args.push(proxy_val.to_string());
+    }
+    if let Some(cookies_path) = options.cookies_file {
+        let raw = cookies_path.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.starts_with('-') {
+            return Err(ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: "Invalid cookies file path".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if !trimmed.is_empty() {
+            args.push("--cookies".to_string());
+            args.push(trimmed.to_string());
+        }
     }
     args.extend([
         "--js-runtimes".to_string(),
@@ -78,4 +104,37 @@ pub fn build_ytdlp_command(
         args,
         clean_env,
     })
+}
+
+/// Constructs a hardened `yt-dlp` argv invocation bound to a verified component set and local relay.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ytdlp_command(
+    ytdlp_bin: &Path,
+    ffmpeg_dir: &Path,
+    deno_bin: &Path,
+    local_relay_proxy_url: &str,
+    format_expr: &str,
+    output_template: &str,
+    page_url: &str,
+    fragment_concurrency: u8,
+) -> Result<ControlledCommandSpec, ErrorDetail> {
+    let trimmed = local_relay_proxy_url.trim();
+    let proxy_arg = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    };
+    build_ytdlp_command_with_options(
+        ytdlp_bin,
+        ffmpeg_dir,
+        deno_bin,
+        YtdlpCommandOptions {
+            proxy_arg,
+            cookies_file: None,
+        },
+        format_expr,
+        output_template,
+        page_url,
+        fragment_concurrency,
+    )
 }

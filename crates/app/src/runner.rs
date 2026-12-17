@@ -15,8 +15,9 @@ use mdm_engine::{
 };
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
 use mdm_tools::{
-    ComponentLockManifest, ComponentVerificationCache, build_ytdlp_command, classify_ytdlp_stderr,
-    extract_weibo_visitor_target, parse_ytdlp_progress_line,
+    ComponentLockManifest, ComponentVerificationCache, YtdlpCommandOptions,
+    build_ytdlp_command_with_options, classify_ytdlp_stderr, extract_weibo_visitor_target,
+    parse_ytdlp_progress_line,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -102,6 +103,7 @@ pub struct StartRequest {
     pub max_connections: u8,
     pub network_mode: String,
     pub proxy_url: Option<String>,
+    pub ytdlp_cookies_file: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1053,20 +1055,42 @@ fn handle_request(
         format!("下载目录: {}", out_dir.display()),
     );
 
-    let ytdlp_proxy = if matches!(
-        normalize_network_mode(&request.network_mode).as_str(),
-        "manual"
-    ) {
-        request.proxy_url.as_deref().unwrap_or("")
-    } else {
-        ""
+    let normalized_net_mode = normalize_network_mode(&request.network_mode);
+    let ytdlp_proxy_arg = match normalized_net_mode.as_str() {
+        "direct" => Some(""),
+        "manual" => Some(request.proxy_url.as_deref().unwrap_or("")),
+        _ => None,
     };
+    let cookies_path = request
+        .ytdlp_cookies_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref cpath) = cookies_path {
+        if !cpath.is_file() {
+            let detail = ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: format!("配置的 cookies.txt 文件不存在: {}", cpath.display()),
+                retryable: false,
+                retry_after_ms: None,
+            };
+            dialogue.finish("failed", Some("InvalidRequest"), Some(&detail.message));
+            log(event_tx, &request.task_id, detail.message.clone());
+            fail(event_tx, &request.task_id, &request.attempt_id, detail);
+            return;
+        }
+    }
+
     let run_once = |page_url: &str| -> Result<RunOnceOutcome, ErrorDetail> {
-        let spec = build_ytdlp_command(
+        let spec = build_ytdlp_command_with_options(
             &ytdlp_bin,
             ffmpeg_bin.parent().unwrap_or(&root),
             &deno_bin,
-            ytdlp_proxy,
+            YtdlpCommandOptions {
+                proxy_arg: ytdlp_proxy_arg,
+                cookies_file: cookies_path.as_deref(),
+            },
             format_expr(request.media_intent.as_ref()),
             &output_template(&request, &out_dir),
             page_url,
@@ -1076,8 +1100,8 @@ fn handle_request(
             event_tx,
             &request.task_id,
             format!(
-                "执行命令: {}（argv 由受控构造器生成，不经 shell）",
-                spec.executable
+                "执行命令: {}（argv 由受控构造器生成，不经 shell，网络模式={}）",
+                spec.executable, normalized_net_mode
             ),
         );
         dialogue.record(
@@ -1095,6 +1119,22 @@ fn handle_request(
         for key in ["SystemRoot", "TEMP", "TMP"] {
             if let Ok(value) = std::env::var(key) {
                 command.env(key, value);
+            }
+        }
+        if normalized_net_mode == "system" {
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ] {
+                if let Ok(value) = std::env::var(key) {
+                    command.env(key, value);
+                }
             }
         }
         command.envs(spec.clean_env.clone());
@@ -1377,6 +1417,7 @@ mod tests {
             max_connections: 8,
             network_mode: "system".to_string(),
             proxy_url: None,
+            ytdlp_cookies_file: None,
         });
 
         let mut failure = None;
@@ -1420,6 +1461,7 @@ mod tests {
             max_connections: 8,
             network_mode: "system".to_string(),
             proxy_url: None,
+            ytdlp_cookies_file: None,
         };
         assert_eq!(
             output_template(&request, &resolved),

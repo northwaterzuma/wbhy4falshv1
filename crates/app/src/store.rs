@@ -40,6 +40,8 @@ pub struct PersistedState {
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
+    pub ytdlp_cookies_file: Option<String>,
+    #[serde(default)]
     pub default_download_dir: Option<String>,
     #[serde(default)]
     pub use_system_cjk_font: bool,
@@ -71,6 +73,7 @@ impl Default for PersistedState {
             default_max_connections: default_max_connections(),
             network_mode: default_network_mode(),
             proxy_url: None,
+            ytdlp_cookies_file: None,
             default_download_dir: None,
             use_system_cjk_font: false,
             launch_at_startup: false,
