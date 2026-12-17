@@ -961,6 +961,10 @@ fn open_or_reveal_artifact(path: &Path, reveal: bool) -> std::io::Result<()> {
     }
 }
 
+pub fn effective_network_test_ipc_timeout_ms(cli_timeout_ms: u64, probe_timeout_ms: u64) -> u64 {
+    cli_timeout_ms.max(probe_timeout_ms.clamp(100, 15_000).saturating_add(3000))
+}
+
 fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_json::Value) {
     let call = |cmd: &str, args: serde_json::Value| {
         ensure_service_and_send(data_dir, log_dir, cmd, args, cli.timeout_ms, cli.no_autostart)
@@ -1224,7 +1228,9 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 mode,
                 proxy,
                 timeout_ms,
-            } => call(
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
                 "network.test",
                 serde_json::json!({
                     "url": url,
@@ -1232,6 +1238,8 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                     "proxy": proxy,
                     "timeout_ms": timeout_ms,
                 }),
+                effective_network_test_ipc_timeout_ms(cli.timeout_ms, *timeout_ms),
+                cli.no_autostart,
             ),
         },
         Commands::Ui(u) => match &u.action {
@@ -1278,5 +1286,35 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             serde_json::json!({ "verify_components": d.verify_components }),
         ),
         Commands::RegisterHost(_) => unreachable!("handled prior to IPC dispatch"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_test_ipc_timeout_allows_probe_to_finish_before_socket_deadline() {
+        let parsed = Cli::try_parse_from([
+            "rustcatch-cli",
+            "network",
+            "test",
+            "--mode",
+            "manual",
+            "--proxy",
+            "http://127.0.0.1:9999",
+            "--timeout-ms",
+            "1500",
+        ])
+        .expect("parse network test");
+        let Commands::Network(net) = parsed.command else {
+            panic!("expected Network command");
+        };
+        let NetworkSubcmd::Test { timeout_ms, .. } = net.action else {
+            panic!("expected NetworkSubcmd::Test");
+        };
+        assert_eq!(timeout_ms, 1500);
+        assert!(effective_network_test_ipc_timeout_ms(parsed.timeout_ms, timeout_ms) >= 4500);
+        assert_eq!(effective_network_test_ipc_timeout_ms(5000, 10_000), 13_000);
     }
 }
