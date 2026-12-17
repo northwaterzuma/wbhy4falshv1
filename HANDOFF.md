@@ -352,3 +352,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 P5-T02 交接文档：[docs/handoff/HANDOFF_P5_T02.md](docs/handoff/HANDOFF_P5_T02.md)。
 - 下一动作：交回规划并启动 **P5-T01**（FTP/FTPS 协议接入与高级认证）。
 
+## P5-T01：FTP/FTPS 协议引擎与 HTTP Basic / SHA-256 Digest 认证（2026-12-17）
+
+- 提交：`a54881d`（FTP/FTPS 真实传输引擎 + Basic/SHA-256 Digest + CLI/UI/IPC 接入与 8 项集成测试）、`c13dda8`（FTP 首块立即上报进度并加稳 REST 续传用例），分支 `rustcatch/p5-full-parity`。
+- 本轮改动：在 `ftp.rs` 实现被动 `EPSV`/`PASV`、隐式 `:990` 与显式 `AUTH TLS + PBSZ 0 + PROT P`（拒降明文）、`FEAT`/`SIZE`/`MDTM` + `REST` 续传（`MDTM` 变更重置 `.part`）、`PASS REDACTED` 脱敏与限速落盘；在 `auth.rs`/`transfer.rs` 实现 HTTP Basic 与 RFC 7616 `SHA-256` Digest、跨站重定向剥离凭据与纯 SSPI 拒绝；在 CLI/UI/IPC 接入 `NativeFtp`、`--engine ftp`、显式拒绝 `sftp://`（退出码 `2`）并更新 [agent.md](agent.md)。
+- CI 实测（Run `50037752847`）：`Contract Suite`、`Rust Build & Test (ubuntu-latest)` 与 `Rust Build & Test (windows-latest)` 均 `success`——Win/Ubuntu 均为 **115 passed / 0 failed**（38 个测试二进制，0 warnings）；`macos-latest` (`154251763944`) 归档时仍在排队（`[未验证]`）。
+- Windows `.exe` 真机实测：`run_p5_t01_exe_e2e.py` 4/4 全过——FTP `task-1`（`PASS REDACTED`、零明文泄密）与 HTTP SHA-256 Digest `task-2` 均 `Completed` 且 SHA-256 一致；`sftp://` 返回退出码 `2`；`rustcatch.exe --start-minimized` 空闲内存 **`112.45 MB`**、`CLEAN_EXIT_CODE=0`。
+- 完整 P5-T01 交接文档：[docs/handoff/HANDOFF_P5_T01.md](docs/handoff/HANDOFF_P5_T01.md)。
+- 下一动作：推进 **P5-T04**（macOS / Linux 桌面能力适配层、NMH/自启注册及全量项目完工评审）。
+
