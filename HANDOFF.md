@@ -370,3 +370,10 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 P5-T04 交接文档：[docs/handoff/HANDOFF_P5_T04.md](docs/handoff/HANDOFF_P5_T04.md)。
 - 下一动作：由规划模型复核 `P5-T01..T04` 全量交付状态并向用户汇报，确认是否将 `rustcatch/p5-full-parity` 合并至 `main` 发布。
 
+## v0.4.0 正式合并与 Release 发布（2026-12-17）
+
+- 分支与标签：`rustcatch/p5-full-parity` 已快进合并至 `main`（`23035ad`），并已发布正式版标签 [`v0.4.0`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.4.0)。
+- CI 与 Release 实测：`main` Run `50043494301` 4/4 `success`——**Ubuntu (`154271524697`)、macOS arm64 (`154271524735`)、Windows (`154271524717`) 三平台均 120 passed across 39 binaries, 0 failed, 0 warnings**；Release Run `50043502710` 成功生成 `rustcatch-win64-portable.zip`（**213,584,329 B** / `203.69 MB`，SHA-256 `8fe802aadc6c29a20636bd1978a9f370e304d72e780efb68de0100ff1c299d8c`）。
+- 本机解包实测（`verify_v040_release.py`）：`COMPONENT_LOCK.json` 为 `resolved_verified`（`ytdlp-2026.12.12-deno-v2.9.9-ffmpeg-n9.1`），`doctor --verify-components` 返回 `os=windows` / `tray_supported=true`，`register-host --browser firefox` 与 `sftp://` 拒绝/`ftp` 路由正常，`rustcatch.exe --start-minimized` 空闲内存 **`114.62 MB`**、`CLEAN_EXIT_CODE=0`。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V040_RELEASE.md](docs/handoff/HANDOFF_V040_RELEASE.md)。
+
