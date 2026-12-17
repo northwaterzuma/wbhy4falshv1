@@ -282,3 +282,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 Phase 3 交接文档：[docs/handoff/HANDOFF_PHASE_3.md](docs/handoff/HANDOFF_PHASE_3.md)。
 - 下一动作：按既定计划启动 Phase 4（`egui` 自绘排版、高性能虚拟滚动表格、IDM 浅色 Design Tokens、可编辑选项页与事件驱动重绘）。
 
+## v0.2 Phase 4：egui 自绘排版、虚拟滚动表格、事件驱动重绘与内存优化（2026-12-17）
+
+- 提交：`769ff1f4303e650dc1938fadb98d2259fedab4eb`（Phase 4 主实现）与 `6f1d71943983086ce65a60227daa5c2a8e942b43`（按需加载系统 CJK 字体将空闲内存从 169.14 MB 压回 111.78 MB，分支 `rustcatch/v0.2-chief-upgrade`）。
+- 本轮改动：改造 `fonts.rs`（保留原生等宽数字第 0 位防抖动 + `RUSTCATCH_SYSTEM_CJK_FONT=1` 按需回退）；新增 `theme.rs`（IDM 浅色 Design Tokens 与物理像素对齐 `snap_px`）；新增 `table_view.rs`（`egui::Painter`+`Galley`+`ScrollArea::show_rows` 虚拟滚动表格、单遍 O(N) 分类计数、UI-04 速度折线画布、空状态引导）；在 `runner.rs`/`ui.rs`/`app.rs`/`main.rs` 接入 Worker 事件驱动重绘、搜索框、快捷键、双击打开、可编辑持久化的 `Options` 表单并按 D6 隐藏 `SiteGrabber` 占位入口；新增 `crates/app/tests/phase4_ui_perf.rs`（4 项测试）。
+- CI 实测（Run `49955265275`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **91 passed / 0 failed**（32 个测试二进制，0 warnings）。
+- 本地实测 CI Windows 产物（`phase-4-lean`）：`rustcatch.exe` 10.806 MB、`rustcatch-cli.exe` 1.218 MB；GUI 启动 1.5s 存活、`WorkingSet64` 从优化前 `169.14 MB` 回落至 **`111.78 MB`**、IPC `doctor`/`daemon stop` 零强杀退出 (`CLEAN_EXIT_CODE=0`)；复跑 `run_phase4_exe_e2e.py` 8 项全过（`doctor` `80.68 ms`，`task add --wait` `66.83 ms`）。
+- 完整 Phase 4 交接文档：[docs/handoff/HANDOFF_PHASE_4.md](docs/handoff/HANDOFF_PHASE_4.md)。
+- 下一动作：交回规划模型进行双视角终审并向用户呈现最终四项汇报。
+
