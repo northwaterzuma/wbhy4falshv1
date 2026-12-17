@@ -212,7 +212,7 @@ fn sanitize_task_token(task_id: &str) -> String {
     }
 }
 
-fn build_http_client(
+pub(crate) fn build_http_client(
     network_mode: &str,
     proxy_url: Option<&str>,
     connect_timeout: Duration,

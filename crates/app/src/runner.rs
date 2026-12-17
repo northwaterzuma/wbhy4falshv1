@@ -7,7 +7,8 @@
 use crate::process_tree::{ChildWaitOutcome, ManagedChild};
 use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
 use mdm_engine::{
-    NetworkTestResult, SharedRateLimiter, TransferConfig, execute_http_download,
+    NetworkTestResult, SharedRateLimiter, TransferConfig, ZipExtractResult, ZipPreviewResult,
+    execute_http_download, extract_remote_zip_entry, fetch_remote_zip_preview,
     normalize_network_mode, redact_proxy_url, test_network_connectivity,
 };
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
@@ -235,6 +236,90 @@ impl WorkerHandle {
                 &network_mode,
                 proxy_url.as_deref(),
                 &target_url,
+                timeout_ms,
+            )
+            .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_zip_preview_blocking(
+        &self,
+        url: &str,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<ZipPreviewResult, ErrorDetail> {
+        self.tokio_rt.block_on(fetch_remote_zip_preview(
+            url,
+            network_mode,
+            proxy_url,
+            timeout_ms,
+        ))
+    }
+
+    pub fn spawn_zip_preview(
+        &self,
+        url: String,
+        network_mode: String,
+        proxy_url: Option<String>,
+        timeout_ms: u64,
+    ) -> Receiver<Result<ZipPreviewResult, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res =
+                fetch_remote_zip_preview(&url, &network_mode, proxy_url.as_deref(), timeout_ms)
+                    .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_zip_extract_blocking(
+        &self,
+        url: &str,
+        entry_name: &str,
+        output_dir: &Path,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<ZipExtractResult, ErrorDetail> {
+        self.tokio_rt.block_on(extract_remote_zip_entry(
+            url,
+            entry_name,
+            output_dir,
+            network_mode,
+            proxy_url,
+            timeout_ms,
+        ))
+    }
+
+    pub fn spawn_zip_extract(
+        &self,
+        url: String,
+        entry_name: String,
+        output_dir: PathBuf,
+        network_mode: String,
+        proxy_url: Option<String>,
+        timeout_ms: u64,
+    ) -> Receiver<Result<ZipExtractResult, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = extract_remote_zip_entry(
+                &url,
+                &entry_name,
+                &output_dir,
+                &network_mode,
+                proxy_url.as_deref(),
                 timeout_ms,
             )
             .await;

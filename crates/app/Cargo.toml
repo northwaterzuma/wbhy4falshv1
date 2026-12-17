@@ -25,3 +25,7 @@ chrono.workspace = true
 uuid.workspace = true
 egui.workspace = true
 eframe.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+crc32fast.workspace = true

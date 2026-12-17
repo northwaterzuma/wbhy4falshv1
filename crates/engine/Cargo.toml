@@ -16,3 +16,5 @@ thiserror.workspace = true
 url.workspace = true
 chrono.workspace = true
 reqwest.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true

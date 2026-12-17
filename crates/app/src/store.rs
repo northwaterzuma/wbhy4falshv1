@@ -47,6 +47,8 @@ pub struct PersistedState {
     pub launch_at_startup: bool,
     #[serde(default = "crate::model::default_category_rules")]
     pub category_rules: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub completion_action: crate::scheduler::CompletionActionConfig,
 }
 
 impl Default for PersistedState {
@@ -69,6 +71,7 @@ impl Default for PersistedState {
             use_system_cjk_font: false,
             launch_at_startup: false,
             category_rules: crate::model::default_category_rules(),
+            completion_action: crate::scheduler::CompletionActionConfig::default(),
         }
     }
 }

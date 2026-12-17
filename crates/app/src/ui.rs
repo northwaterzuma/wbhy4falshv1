@@ -9,20 +9,24 @@ use crate::runner::{
     DownloadEngineMode, StartRequest, WorkerEvent, WorkerHandle, select_download_engine,
     spawn_worker_with_config,
 };
+use crate::scheduler::{
+    CompletionActionConfig, ShutdownCountdownState, trigger_os_shutdown_if_allowed,
+};
 use crate::site_log::{LogRedactor, SiteLogConfig, SiteLogStore};
 use crate::store::{JsonWalStore, PersistedState, StateRepository, reconcile_recovered_state};
 use crate::task_coordinator::TaskCoordinator;
 use mdm_ipc::{
     CURRENT_SCHEMA_VERSION, CallerOriginKind, CallerScope, CapabilityScope, CollisionPolicy,
-    ControlOp, DirectoryPolicy, MediaIntent, MediaKind, MediaPreset, OutputPolicy, Replayability,
-    ResponseStatus, SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState, sanitize_file_name,
+    ControlOp, DirectoryPolicy, ErrorDetail, MediaIntent, MediaKind, MediaPreset, OutputPolicy,
+    Replayability, ResponseStatus, SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState,
+    sanitize_file_name,
 };
 use mdm_tools::video::extract_youtube_identity;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +52,7 @@ pub enum UiDialog {
     Options,
     QueueScheduler,
     SiteGrabber,
+    ZipPreview,
     TaskLog,
     About,
 }
@@ -68,6 +73,7 @@ pub enum AppAction {
     OpenOptions,
     OpenScheduler,
     OpenGrabber,
+    OpenZipPreview,
     OpenTaskLog,
     ClearLog,
     OpenAbout,
@@ -191,6 +197,21 @@ pub struct RustCatchDesktopApp {
     pub proxy_test_in_flight: bool,
     pub proxy_test_status: Option<(bool, String)>,
     pub proxy_test_rx: Option<Receiver<mdm_engine::NetworkTestResult>>,
+    pub completion_action: CompletionActionConfig,
+    pub shutdown_countdown: ShutdownCountdownState,
+    pub last_countdown_tick: Option<Instant>,
+    pub options_notify_desktop: bool,
+    pub options_open_folder_on_complete: bool,
+    pub options_shutdown_on_queue_complete: bool,
+    pub options_shutdown_countdown_secs: String,
+    pub zip_preview_url_input: String,
+    pub zip_preview_in_flight: bool,
+    pub zip_preview_result: Option<mdm_engine::ZipPreviewResult>,
+    pub zip_preview_error: Option<String>,
+    pub zip_preview_rx: Option<Receiver<Result<mdm_engine::ZipPreviewResult, ErrorDetail>>>,
+    pub zip_extract_in_flight: bool,
+    pub zip_extract_status: Option<(bool, String)>,
+    pub zip_extract_rx: Option<Receiver<Result<mdm_engine::ZipExtractResult, ErrorDetail>>>,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -260,6 +281,21 @@ impl Default for RustCatchDesktopApp {
             proxy_test_in_flight: false,
             proxy_test_status: None,
             proxy_test_rx: None,
+            completion_action: CompletionActionConfig::default(),
+            shutdown_countdown: ShutdownCountdownState::default(),
+            last_countdown_tick: None,
+            options_notify_desktop: true,
+            options_open_folder_on_complete: false,
+            options_shutdown_on_queue_complete: false,
+            options_shutdown_countdown_secs: "60".to_string(),
+            zip_preview_url_input: String::new(),
+            zip_preview_in_flight: false,
+            zip_preview_result: None,
+            zip_preview_error: None,
+            zip_preview_rx: None,
+            zip_extract_in_flight: false,
+            zip_extract_status: None,
+            zip_extract_rx: None,
         }
     }
 }
@@ -421,6 +457,21 @@ impl RustCatchDesktopApp {
             proxy_test_in_flight: false,
             proxy_test_status: None,
             proxy_test_rx: None,
+            completion_action: CompletionActionConfig::default(),
+            shutdown_countdown: ShutdownCountdownState::default(),
+            last_countdown_tick: None,
+            options_notify_desktop: true,
+            options_open_folder_on_complete: false,
+            options_shutdown_on_queue_complete: false,
+            options_shutdown_countdown_secs: "60".to_string(),
+            zip_preview_url_input: String::new(),
+            zip_preview_in_flight: false,
+            zip_preview_result: None,
+            zip_preview_error: None,
+            zip_preview_rx: None,
+            zip_extract_in_flight: false,
+            zip_extract_status: None,
+            zip_extract_rx: None,
         };
 
         match state_store.load() {
@@ -442,6 +493,9 @@ impl RustCatchDesktopApp {
                 app.use_system_cjk_font = persisted.use_system_cjk_font;
                 app.launch_at_startup = persisted.launch_at_startup;
                 app.category_rules = normalize_category_rules(&persisted.category_rules);
+                app.completion_action = persisted.completion_action.clone();
+                app.completion_action.shutdown_countdown_seconds =
+                    app.completion_action.shutdown_countdown_seconds.max(30);
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -495,6 +549,7 @@ impl RustCatchDesktopApp {
             use_system_cjk_font: self.use_system_cjk_font,
             launch_at_startup: self.launch_at_startup,
             category_rules: self.category_rules.clone(),
+            completion_action: self.completion_action.clone(),
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -594,6 +649,53 @@ impl RustCatchDesktopApp {
             );
             self.proxy_test_status = Some((res.ok, summary));
         }
+
+        let finished_preview = self
+            .zip_preview_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = finished_preview {
+            self.zip_preview_in_flight = false;
+            self.zip_preview_rx = None;
+            match res {
+                Ok(preview) => {
+                    self.zip_preview_error = None;
+                    self.status_message = format!(
+                        "ZIP 预览成功: {} 个条目 (仅拉取 {} B / 总 {} B)",
+                        preview.entry_count, preview.bytes_fetched, preview.total_archive_bytes
+                    );
+                    self.zip_preview_result = Some(preview);
+                }
+                Err(err) => {
+                    self.zip_preview_error = Some(format!("{:?}: {}", err.code, err.message));
+                    self.status_message = format!("ZIP 预览失败: {}", err.message);
+                }
+            }
+        }
+
+        let finished_extract = self
+            .zip_extract_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = finished_extract {
+            self.zip_extract_in_flight = false;
+            self.zip_extract_rx = None;
+            match res {
+                Ok(ext) => {
+                    let msg = format!(
+                        "已提取 {} -> {} ({} B, CRC32={})",
+                        ext.entry_name, ext.output_path, ext.uncompressed_bytes, ext.crc32_hex
+                    );
+                    self.push_log(LogLevel::Info, "zip_extract", msg.clone());
+                    self.zip_extract_status = Some((true, msg));
+                }
+                Err(err) => {
+                    let msg = format!("提取失败 {:?}: {}", err.code, err.message);
+                    self.push_log(LogLevel::Error, "zip_extract", msg.clone());
+                    self.zip_extract_status = Some((false, msg));
+                }
+            }
+        }
     }
 
     pub fn record_worker_event(&mut self, event: WorkerEvent) {
@@ -660,6 +762,52 @@ impl RustCatchDesktopApp {
                 ) {
                     Ok(_) => {
                         self.push_log(LogLevel::Info, &task_id, "下载完成");
+                        if self.completion_action.open_folder_on_complete
+                            && std::env::var("RUSTCATCH_DISABLE_COMPLETION_OS_ACTIONS").is_err()
+                        {
+                            if let Some(ref p) = final_path {
+                                let pb = PathBuf::from(p);
+                                if pb.exists() {
+                                    let _ = Self::spawn_os_open_path(&pb, true, pb.is_file());
+                                }
+                            }
+                        }
+                        let pending_active = self.coordinator.tasks.values().any(|t| {
+                            matches!(
+                                t.state,
+                                TaskState::Queued
+                                    | TaskState::Resolving
+                                    | TaskState::Running
+                                    | TaskState::Finishing
+                                    | TaskState::Pausing
+                                    | TaskState::Cancelling
+                            )
+                        });
+                        let any_failed = self
+                            .coordinator
+                            .tasks
+                            .values()
+                            .any(|t| t.state == TaskState::Failed);
+                        if self.completion_action.shutdown_on_queue_complete
+                            && !pending_active
+                            && !any_failed
+                        {
+                            self.shutdown_countdown = ShutdownCountdownState::start_if_eligible(
+                                &self.completion_action,
+                                true,
+                            );
+                            self.last_countdown_tick = Some(Instant::now());
+                            if self.shutdown_countdown.active {
+                                self.push_log(
+                                    LogLevel::Info,
+                                    "scheduler",
+                                    format!(
+                                        "全部任务已完成，将在 {} 秒后自动关机（可点击取消关机）",
+                                        self.shutdown_countdown.remaining_seconds
+                                    ),
+                                );
+                            }
+                        }
                         self.persist_state();
                     }
                     Err(error) => self.push_log(
@@ -1131,6 +1279,106 @@ impl RustCatchDesktopApp {
                 (cat.to_string(), format_extension_list(list))
             })
             .collect();
+        self.options_notify_desktop = self.completion_action.notify_desktop;
+        self.options_open_folder_on_complete = self.completion_action.open_folder_on_complete;
+        self.options_shutdown_on_queue_complete = self.completion_action.shutdown_on_queue_complete;
+        self.options_shutdown_countdown_secs =
+            self.completion_action.shutdown_countdown_seconds.max(30).to_string();
+    }
+
+    pub fn apply_completion_action_draft(&mut self) {
+        self.completion_action.notify_desktop = self.options_notify_desktop;
+        self.completion_action.open_folder_on_complete = self.options_open_folder_on_complete;
+        self.completion_action.shutdown_on_queue_complete =
+            self.options_shutdown_on_queue_complete;
+        let secs = self
+            .options_shutdown_countdown_secs
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(60)
+            .max(30);
+        self.completion_action.shutdown_countdown_seconds = secs;
+    }
+
+    pub fn trigger_zip_preview(&mut self, url: String) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            self.zip_preview_error = Some("请输入远程 ZIP 文件 URL".to_string());
+            return;
+        }
+        self.zip_preview_url_input = trimmed.clone();
+        self.zip_preview_in_flight = true;
+        self.zip_preview_error = None;
+        self.zip_extract_status = None;
+        self.zip_preview_rx = Some(self.worker.spawn_zip_preview(
+            trimmed,
+            self.network_mode.clone(),
+            self.proxy_url.clone(),
+            15_000,
+        ));
+    }
+
+    pub fn trigger_zip_extract(&mut self, entry_name: String) {
+        let url = self.zip_preview_url_input.trim().to_string();
+        if url.is_empty() {
+            self.zip_extract_status = Some((false, "请先预览远程 ZIP URL".to_string()));
+            return;
+        }
+        let out_dir = PathBuf::from(
+            self.default_download_dir
+                .clone()
+                .unwrap_or_else(default_download_directory),
+        );
+        self.zip_extract_in_flight = true;
+        self.zip_extract_status = Some((true, format!("正在仅拉取条目 {} ...", entry_name)));
+        self.zip_extract_rx = Some(self.worker.spawn_zip_extract(
+            url,
+            entry_name,
+            out_dir,
+            self.network_mode.clone(),
+            self.proxy_url.clone(),
+            30_000,
+        ));
+    }
+
+    pub fn tick_shutdown_countdown(&mut self) -> bool {
+        if !self.shutdown_countdown.active {
+            return false;
+        }
+        let now = Instant::now();
+        let should_step = self
+            .last_countdown_tick
+            .map(|prev| now.duration_since(prev) >= std::time::Duration::from_secs(1))
+            .unwrap_or(true);
+        if !should_step {
+            return false;
+        }
+        self.last_countdown_tick = Some(now);
+        if self.shutdown_countdown.tick_second() {
+            match trigger_os_shutdown_if_allowed() {
+                Ok(true) => {
+                    self.push_log(LogLevel::Info, "scheduler", "倒计时结束，已执行系统关机");
+                }
+                Ok(false) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        "scheduler",
+                        "倒计时结束（RUSTCATCH_DISABLE_SYSTEM_SHUTDOWN 已阻断真实关机）",
+                    );
+                }
+                Err(err) => {
+                    self.push_log(LogLevel::Error, "scheduler", err);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_shutdown_countdown(&mut self) {
+        self.shutdown_countdown.cancel();
+        self.last_countdown_tick = None;
+        self.status_message = "已取消队列完成自动关机倒计时".to_string();
     }
 
     pub fn apply_category_rules_draft(&mut self) {
@@ -1302,43 +1550,47 @@ impl RustCatchDesktopApp {
             return;
         };
 
-        let spawn_res = {
-            #[cfg(windows)]
-            {
-                if reveal && is_file {
-                    std::process::Command::new("explorer")
-                        .arg(format!("/select,{}", path.display()))
-                        .spawn()
-                } else if reveal {
-                    std::process::Command::new("explorer").arg(&path).spawn()
-                } else {
-                    std::process::Command::new("cmd")
-                        .args(["/C", "start", ""])
-                        .arg(&path)
-                        .spawn()
-                }
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let mut cmd = std::process::Command::new("open");
-                if reveal && is_file {
-                    cmd.arg("-R");
-                }
-                cmd.arg(&path).spawn()
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                let open_path = if reveal && is_file {
-                    path.parent().unwrap_or(&path)
-                } else {
-                    &path
-                };
-                std::process::Command::new("xdg-open").arg(open_path).spawn()
-            }
-        };
-
-        if let Err(err) = spawn_res {
+        if let Err(err) = Self::spawn_os_open_path(&path, reveal, is_file) {
             self.status_message = format!("打开失败: {}", err);
+        }
+    }
+
+    fn spawn_os_open_path(
+        path: &std::path::Path,
+        reveal: bool,
+        is_file: bool,
+    ) -> std::io::Result<std::process::Child> {
+        #[cfg(windows)]
+        {
+            if reveal && is_file {
+                std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .spawn()
+            } else if reveal {
+                std::process::Command::new("explorer").arg(path).spawn()
+            } else {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", ""])
+                    .arg(path)
+                    .spawn()
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("open");
+            if reveal && is_file {
+                cmd.arg("-R");
+            }
+            cmd.arg(path).spawn()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let open_path = if reveal && is_file {
+                path.parent().unwrap_or(path)
+            } else {
+                path
+            };
+            std::process::Command::new("xdg-open").arg(open_path).spawn()
         }
     }
 
@@ -1377,6 +1629,11 @@ impl RustCatchDesktopApp {
             AppAction::OpenGrabber => {
                 self.open_dialog = Some(UiDialog::SiteGrabber);
                 self.status_message = "已打开“站点抓取”窗口".to_string();
+            }
+            AppAction::OpenZipPreview => {
+                self.zip_preview_error = None;
+                self.open_dialog = Some(UiDialog::ZipPreview);
+                self.status_message = "已打开“远程 ZIP 预览”窗口".to_string();
             }
             AppAction::OpenTaskLog => {
                 self.open_dialog = Some(UiDialog::TaskLog);

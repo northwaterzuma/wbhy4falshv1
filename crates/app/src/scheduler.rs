@@ -35,6 +35,7 @@ impl ScheduleRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompletionActionConfig {
     pub notify_desktop: bool,
     pub open_folder_on_complete: bool,
@@ -44,7 +45,20 @@ pub struct CompletionActionConfig {
     pub shutdown_countdown_seconds: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Default for CompletionActionConfig {
+    fn default() -> Self {
+        Self {
+            notify_desktop: true,
+            open_folder_on_complete: false,
+            antivirus_executable: None,
+            antivirus_args: Vec::new(),
+            shutdown_on_queue_complete: false,
+            shutdown_countdown_seconds: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ShutdownCountdownState {
     pub active: bool,
     pub remaining_seconds: u32,
@@ -71,5 +85,44 @@ impl ShutdownCountdownState {
     pub fn cancel(&mut self) {
         self.active = false;
         self.cancelled_by_user = true;
+    }
+
+    pub fn tick_second(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.remaining_seconds <= 1 {
+            self.remaining_seconds = 0;
+            self.active = false;
+            return true;
+        }
+        self.remaining_seconds -= 1;
+        false
+    }
+}
+
+/// Triggers OS shutdown once the countdown expires, unless `RUSTCATCH_DISABLE_SYSTEM_SHUTDOWN` is set.
+pub fn trigger_os_shutdown_if_allowed() -> Result<bool, String> {
+    if std::env::var("RUSTCATCH_DISABLE_SYSTEM_SHUTDOWN")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("shutdown")
+            .args(["/s", "/t", "0"])
+            .spawn()
+            .map_err(|e| format!("Failed to invoke shutdown: {}", e))?;
+        return Ok(true);
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("shutdown")
+            .args(["-h", "now"])
+            .spawn()
+            .map_err(|e| format!("Failed to invoke shutdown: {}", e))?;
+        Ok(true)
     }
 }

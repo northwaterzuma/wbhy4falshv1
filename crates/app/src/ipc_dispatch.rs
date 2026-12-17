@@ -207,6 +207,14 @@ impl RustCatchDesktopApp {
             ),
             "network.set" => (self.ipc_network_set(args), false),
             "network.test" => (self.ipc_network_test(args), false),
+            "zip.preview" => (self.ipc_zip_preview(args), false),
+            "zip.extract" => (self.ipc_zip_extract(args), false),
+            "completion.get" => (self.ipc_completion_get(), false),
+            "completion.set" => (self.ipc_completion_set(args), false),
+            "completion.cancel_shutdown" => {
+                self.cancel_shutdown_countdown();
+                (self.ipc_completion_get(), false)
+            }
             "ui.status" => (
                 IpcResponse::ok(serde_json::json!({
                     "selected_category": self.selected_category,
@@ -1117,6 +1125,170 @@ impl RustCatchDesktopApp {
         }
     }
 
+    fn resolve_network_override(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<(String, Option<String>), IpcResponse> {
+        let mode_raw = args
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or(self.network_mode.as_str());
+        if !matches!(mode_raw.trim(), "system" | "manual" | "direct" | "proxy") {
+            return Err(IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Invalid mode: expected system|manual|direct",
+            ));
+        }
+        let mode = mdm_engine::normalize_network_mode(mode_raw);
+        let proxy = args
+            .get("proxy")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.proxy_url.clone());
+        if mode == "manual" && proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return Err(IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Manual network mode requires --proxy <url>",
+            ));
+        }
+        Ok((mode, proxy))
+    }
+
+    fn ipc_zip_preview(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let (mode, proxy) = match self.resolve_network_override(args) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15_000)
+            .clamp(100, 60_000);
+        match self
+            .worker
+            .run_zip_preview_blocking(raw_url, &mode, proxy.as_deref(), timeout_ms)
+        {
+            Ok(preview) => {
+                self.log_store.append_daemon(
+                    "info",
+                    "zip_preview",
+                    &format!(
+                        "url={} total={} fetched={} entries={} zip64={}",
+                        preview.url_redacted,
+                        preview.total_archive_bytes,
+                        preview.bytes_fetched,
+                        preview.entry_count,
+                        preview.is_zip64
+                    ),
+                );
+                IpcResponse::ok(serde_json::to_value(preview).unwrap_or_default())
+            }
+            Err(err) => {
+                self.log_store.append_daemon(
+                    "error",
+                    "zip_preview",
+                    &format!("{:?}: {}", err.code, err.message),
+                );
+                err_response(err)
+            }
+        }
+    }
+
+    fn ipc_zip_extract(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let Some(entry_name) = args
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'entry'");
+        };
+        let (mode, proxy) = match self.resolve_network_override(args) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let out_dir = args
+            .get("out_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.default_download_dir.as_deref().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(default_download_directory()));
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30_000)
+            .clamp(100, 120_000);
+        match self.worker.run_zip_extract_blocking(
+            raw_url,
+            entry_name,
+            &out_dir,
+            &mode,
+            proxy.as_deref(),
+            timeout_ms,
+        ) {
+            Ok(extracted) => {
+                self.log_store.append_daemon(
+                    "info",
+                    "zip_extract",
+                    &format!(
+                        "url={} entry={} fetched={} out={} sha256={}",
+                        extracted.url_redacted,
+                        extracted.entry_name,
+                        extracted.compressed_bytes_fetched,
+                        extracted.output_path,
+                        extracted.sha256
+                    ),
+                );
+                IpcResponse::ok(serde_json::to_value(extracted).unwrap_or_default())
+            }
+            Err(err) => {
+                self.log_store.append_daemon(
+                    "error",
+                    "zip_extract",
+                    &format!("{:?}: {}", err.code, err.message),
+                );
+                err_response(err)
+            }
+        }
+    }
+
+    fn ipc_completion_get(&self) -> IpcResponse {
+        IpcResponse::ok(serde_json::json!({
+            "config": self.completion_action,
+            "shutdown_countdown": self.shutdown_countdown,
+        }))
+    }
+
+    fn ipc_completion_set(&mut self, args: &serde_json::Value) -> IpcResponse {
+        if let Some(v) = args.get("notify_desktop").and_then(|v| v.as_bool()) {
+            self.completion_action.notify_desktop = v;
+        }
+        if let Some(v) = args.get("open_folder").and_then(|v| v.as_bool()) {
+            self.completion_action.open_folder_on_complete = v;
+        }
+        if let Some(v) = args.get("shutdown_on_complete").and_then(|v| v.as_bool()) {
+            self.completion_action.shutdown_on_queue_complete = v;
+        }
+        if let Some(v) = args.get("shutdown_countdown").and_then(|v| v.as_u64()) {
+            self.completion_action.shutdown_countdown_seconds = (v as u32).clamp(30, 86_400);
+        }
+        self.sync_options_draft();
+        self.persist_state();
+        self.ipc_completion_get()
+    }
+
     fn ipc_ui_open_dialog(&mut self, args: &serde_json::Value) -> IpcResponse {
         let Some(name) = args.get("dialog").and_then(|v| v.as_str()) else {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'dialog'");
@@ -1126,13 +1298,17 @@ impl RustCatchDesktopApp {
             "info" => AppAction::OpenDownloadInfo,
             "options" => AppAction::OpenOptions,
             "scheduler" => AppAction::OpenScheduler,
+            "zip" => AppAction::OpenZipPreview,
             "log" => AppAction::OpenTaskLog,
             "about" => AppAction::OpenAbout,
             _ => {
                 return IpcResponse::err(
                     2,
                     ErrorCode::InvalidRequest,
-                    format!("Unknown dialog '{}'; expected add|info|options|scheduler|log|about", name),
+                    format!(
+                        "Unknown dialog '{}'; expected add|info|options|scheduler|zip|log|about",
+                        name
+                    ),
                 );
             }
         };

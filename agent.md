@@ -93,22 +93,31 @@
 ### 8. `ui` —— 实时界面联动（当 GUI 运行时即时生效）
 - `ui status`：查看当前选中的分类、打开的弹窗、状态栏摘要与托盘隐藏状态（`hidden_to_tray`）。
 - `ui select-category <category>`：切换主窗口分类过滤（如 `"已完成 (Finished)"`）。
-- `ui open-dialog <add|info|options|scheduler|log|about>`：唤起对应界面弹窗。
+- `ui open-dialog <add|info|options|scheduler|zip|log|about>`：唤起对应界面弹窗。
 - `ui close-dialog`：关闭当前弹窗。
 - `ui show`：从托盘显示并恢复主窗口焦点。
 - `ui hide`：将主窗口隐藏到系统托盘后台常驻。
 
-### 9. `logs` —— 独立网站对话日志排障与清理
+### 9. `zip` —— 远程 ZIP/ZIP64 Range 预览与单文件提取
+- `zip preview <url> [--mode <system|manual|direct>] [--proxy <url>] [--timeout-ms <N>]`：仅通过 HTTP Range 拉取 EOCD 与 Central Directory 预览压缩包内文件列表（服务器不支持 206 Range 或存在目录穿越/炸弹压缩比时立即拒绝，绝不回退下载整包）。
+- `zip extract <url> --entry <name> [--out-dir <dir>] [--mode <system|manual|direct>] [--proxy <url>] [--timeout-ms <N>]`：按字节范围仅下载并解压单个未加密条目，强制核验 CRC-32 并输出 SHA-256（支持 Stored=0 与 Deflate=8）。
+
+### 10. `completion` —— 下载完成后动作与可取消关机倒计时
+- `completion get`：读取完成后动作配置与当前关机倒计时状态。
+- `completion set [--notify-desktop <true|false>] [--open-folder <true|false>] [--shutdown-on-complete <true|false>] [--shutdown-countdown <secs>=30..86400]`：修改并持久化完成后动作（队列无失败全完成且开启自动关机时进入 ≥30 秒倒计时）。
+- `completion cancel-shutdown`：立即中断进行中的自动关机倒计时。
+
+### 11. `logs` —— 独立网站对话日志排障与清理
 - `logs list [--task <id>] [--host <domain>] [--failed-only] [--limit <N>]`：检索 `<log_dir>/index.jsonl`。
 - `logs tail <task_id> [--lines <N>]`：读取指定任务最新 `site-dialogue` JSONL 事件。
 - `logs path [--task <id>]`：返回日志根目录、`site-dialogue` 目录及任务日志绝对路径。
 - `logs cleanup`：执行 14 天 / 200 MiB 日志保留策略清理并生成 `retention.json`。
 
-### 10. `daemon` —— 后台核心服务控制
+### 12. `daemon` —— 后台核心服务控制
 - `daemon status`：查询核心服务 PID、任务数与队列状态。
 - `daemon stop`：保存状态并优雅退出后台核心服务（删除 `control.endpoint.json`）。
 
-### 11. `doctor` & `register-host` —— 诊断与浏览器宿主注册
+### 13. `doctor` & `register-host` —— 诊断与浏览器宿主注册
 - `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
 - `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge>] [--install | --uninstall]`：输出或安装 Chrome/Edge Native Messaging 清单及 Windows `HKCU` 注册表项（无需核心服务运行即可执行）。
 

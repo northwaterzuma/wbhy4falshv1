@@ -2059,8 +2059,10 @@ name = "mdm-app"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "crc32fast",
  "eframe",
  "egui",
+ "flate2",
  "hex",
  "hmac",
  "mdm-engine",
@@ -2080,6 +2082,8 @@ name = "mdm-engine"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "crc32fast",
+ "flate2",
  "hex",
  "mdm-ipc",
  "reqwest",

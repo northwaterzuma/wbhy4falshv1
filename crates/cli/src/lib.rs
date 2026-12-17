@@ -98,6 +98,10 @@ pub enum Commands {
     Limit(LimitCmd),
     /// Read and update network/proxy mode
     Network(NetworkCmd),
+    /// Inspect or inspect-extract remote ZIP/ZIP64 archives over HTTP Range
+    Zip(ZipCmd),
+    /// Manage post-completion actions and shutdown countdown
+    Completion(CompletionCmd),
     /// Control and inspect live GUI state
     Ui(UiCmd),
     /// Query redacted site-dialogue logs and run retention cleanup
@@ -322,6 +326,65 @@ pub enum NetworkSubcmd {
 }
 
 #[derive(Debug, Args)]
+pub struct ZipCmd {
+    #[command(subcommand)]
+    pub action: ZipSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ZipSubcmd {
+    /// Preview entries of a remote HTTP/HTTPS ZIP archive via tail Range without full download
+    Preview {
+        url: String,
+        #[arg(long, value_parser = ["system", "manual", "direct"])]
+        mode: Option<String>,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = 15_000)]
+        timeout_ms: u64,
+    },
+    /// Extract a single file from a remote HTTP/HTTPS ZIP archive via Range
+    Extract {
+        url: String,
+        #[arg(long)]
+        entry: String,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, value_parser = ["system", "manual", "direct"])]
+        mode: Option<String>,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionCmd {
+    #[command(subcommand)]
+    pub action: CompletionSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CompletionSubcmd {
+    /// Get current post-completion actions and shutdown countdown state
+    Get,
+    /// Update post-completion action settings
+    Set {
+        #[arg(long)]
+        notify_desktop: Option<bool>,
+        #[arg(long)]
+        open_folder: Option<bool>,
+        #[arg(long)]
+        shutdown_on_complete: Option<bool>,
+        #[arg(long)]
+        shutdown_countdown: Option<u32>,
+    },
+    /// Cancel an active auto-shutdown countdown immediately
+    CancelShutdown,
+}
+
+#[derive(Debug, Args)]
 pub struct UiCmd {
     #[command(subcommand)]
     pub action: UiSubcmd,
@@ -333,7 +396,7 @@ pub enum UiSubcmd {
     Status,
     /// Switch active category filter in GUI
     SelectCategory { category: String },
-    /// Open a GUI dialog (add|info|options|scheduler|log|about)
+    /// Open a GUI dialog (add|info|options|scheduler|zip|log|about)
     OpenDialog { dialog: String },
     /// Close any currently open GUI dialog
     CloseDialog,
@@ -961,8 +1024,21 @@ fn open_or_reveal_artifact(path: &Path, reveal: bool) -> std::io::Result<()> {
     }
 }
 
+pub fn effective_remote_probe_ipc_timeout_ms(
+    cli_timeout_ms: u64,
+    probe_timeout_ms: u64,
+    max_probe_ms: u64,
+    headroom_ms: u64,
+) -> u64 {
+    cli_timeout_ms.max(
+        probe_timeout_ms
+            .clamp(100, max_probe_ms)
+            .saturating_add(headroom_ms),
+    )
+}
+
 pub fn effective_network_test_ipc_timeout_ms(cli_timeout_ms: u64, probe_timeout_ms: u64) -> u64 {
-    cli_timeout_ms.max(probe_timeout_ms.clamp(100, 15_000).saturating_add(3000))
+    effective_remote_probe_ipc_timeout_ms(cli_timeout_ms, probe_timeout_ms, 15_000, 3000)
 }
 
 fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_json::Value) {
@@ -1241,6 +1317,68 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 effective_network_test_ipc_timeout_ms(cli.timeout_ms, *timeout_ms),
                 cli.no_autostart,
             ),
+        },
+        Commands::Zip(z) => match &z.action {
+            ZipSubcmd::Preview {
+                url,
+                mode,
+                proxy,
+                timeout_ms,
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "zip.preview",
+                serde_json::json!({
+                    "url": url,
+                    "mode": mode,
+                    "proxy": proxy,
+                    "timeout_ms": timeout_ms,
+                }),
+                effective_remote_probe_ipc_timeout_ms(cli.timeout_ms, *timeout_ms, 60_000, 5000),
+                cli.no_autostart,
+            ),
+            ZipSubcmd::Extract {
+                url,
+                entry,
+                out_dir,
+                mode,
+                proxy,
+                timeout_ms,
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "zip.extract",
+                serde_json::json!({
+                    "url": url,
+                    "entry": entry,
+                    "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "mode": mode,
+                    "proxy": proxy,
+                    "timeout_ms": timeout_ms,
+                }),
+                effective_remote_probe_ipc_timeout_ms(cli.timeout_ms, *timeout_ms, 120_000, 5000),
+                cli.no_autostart,
+            ),
+        },
+        Commands::Completion(c) => match &c.action {
+            CompletionSubcmd::Get => call("completion.get", serde_json::json!({})),
+            CompletionSubcmd::Set {
+                notify_desktop,
+                open_folder,
+                shutdown_on_complete,
+                shutdown_countdown,
+            } => call(
+                "completion.set",
+                serde_json::json!({
+                    "notify_desktop": notify_desktop,
+                    "open_folder": open_folder,
+                    "shutdown_on_complete": shutdown_on_complete,
+                    "shutdown_countdown": shutdown_countdown,
+                }),
+            ),
+            CompletionSubcmd::CancelShutdown => {
+                call("completion.cancel_shutdown", serde_json::json!({}))
+            }
         },
         Commands::Ui(u) => match &u.action {
             UiSubcmd::Status => call("ui.status", serde_json::json!({})),

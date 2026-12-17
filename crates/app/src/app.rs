@@ -62,8 +62,27 @@ impl eframe::App for RustCatchDesktopApp {
             self.fonts_applied_system_cjk = desired_cjk;
         }
         let mut action: Option<AppAction> = None;
+        let _ = self.tick_shutdown_countdown();
+        if self.shutdown_countdown.active {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         egui::TopBottomPanel::top("idm_menu_and_toolbar").show(ctx, |ui| {
+            if self.shutdown_countdown.active {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(190, 40, 40),
+                        format!(
+                            "队列全部完成后将在 {} 秒后自动关机",
+                            self.shutdown_countdown.remaining_seconds
+                        ),
+                    );
+                    if ui.button("立即取消关机").clicked() {
+                        self.cancel_shutdown_countdown();
+                    }
+                });
+                ui.separator();
+            }
             ui.horizontal(|ui| {
                 ui.menu_button("任务(T)", |ui| {
                     if ui.button("添加地址... (Ctrl+N)").clicked() {
@@ -71,6 +90,9 @@ impl eframe::App for RustCatchDesktopApp {
                     }
                     if ui.button("下载信息...").clicked() {
                         action = Some(AppAction::OpenDownloadInfo);
+                    }
+                    if ui.button("远程 ZIP 预览...").clicked() {
+                        action = Some(AppAction::OpenZipPreview);
                     }
                     ui.separator();
                     if ui.button("开始队列").clicked() {
@@ -572,6 +594,10 @@ impl RustCatchDesktopApp {
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
                 let mut launch_at_startup = self.options_launch_at_startup;
+                let mut notify_desktop = self.options_notify_desktop;
+                let mut open_folder_on_complete = self.options_open_folder_on_complete;
+                let mut shutdown_on_complete = self.options_shutdown_on_queue_complete;
+                let mut shutdown_secs = self.options_shutdown_countdown_secs.clone();
                 let mut rule_drafts = self.options_category_rules.clone();
                 let proxy_testing = self.proxy_test_in_flight;
                 let proxy_status = self.proxy_test_status.clone();
@@ -670,6 +696,23 @@ impl RustCatchDesktopApp {
                                 }
                             });
                         ui.separator();
+                        egui::CollapsingHeader::new("下载完成后动作")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.checkbox(&mut notify_desktop, "下载完成后状态提示");
+                                ui.checkbox(&mut open_folder_on_complete, "下载完成后自动打开所在目录");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut shutdown_on_complete,
+                                        "全部队列无失败完成后自动关机 (倒计时秒数 ≥ 30)",
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut shutdown_secs)
+                                            .desired_width(60.0),
+                                    );
+                                });
+                            });
+                        ui.separator();
                         ui.label(format!("网站对话日志目录: {}", dialogue_dir.display()));
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -691,6 +734,10 @@ impl RustCatchDesktopApp {
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
+                self.options_notify_desktop = notify_desktop;
+                self.options_open_folder_on_complete = open_folder_on_complete;
+                self.options_shutdown_on_queue_complete = shutdown_on_complete;
+                self.options_shutdown_countdown_secs = shutdown_secs;
                 self.options_category_rules = rule_drafts;
 
                 if reset_rules {
@@ -716,6 +763,7 @@ impl RustCatchDesktopApp {
                     let mode = self.options_network_mode.clone();
                     let proxy = Some(self.options_proxy_input.clone());
                     self.apply_category_rules_draft();
+                    self.apply_completion_action_draft();
                     self.apply_options(
                         dir,
                         max_c,
@@ -799,6 +847,112 @@ impl RustCatchDesktopApp {
                             close = true;
                         }
                     });
+                if close {
+                    keep_open = false;
+                }
+            }
+            UiDialog::ZipPreview => {
+                let mut url_input = self.zip_preview_url_input.clone();
+                let previewing = self.zip_preview_in_flight;
+                let extracting = self.zip_extract_in_flight;
+                let preview_err = self.zip_preview_error.clone();
+                let extract_status = self.zip_extract_status.clone();
+                let preview_opt = self.zip_preview_result.clone();
+                let mut do_preview = false;
+                let mut extract_entry: Option<String> = None;
+                let mut close = false;
+
+                egui::Window::new("远程 ZIP/ZIP64 Range 预览与挑文件下载")
+                    .open(&mut keep_open)
+                    .default_width(680.0)
+                    .default_height(420.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("ZIP 地址");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut url_input)
+                                    .desired_width(440.0)
+                                    .hint_text("https://example.com/archive.zip"),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !previewing,
+                                    egui::Button::new(if previewing {
+                                        "探测中..."
+                                    } else {
+                                        "预览目录"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                do_preview = true;
+                            }
+                        });
+                        if let Some(ref err) = preview_err {
+                            ui.colored_label(egui::Color32::from_rgb(190, 40, 40), err);
+                        }
+                        if let Some((ok, ref msg)) = extract_status {
+                            let color = if ok {
+                                egui::Color32::from_rgb(35, 130, 55)
+                            } else {
+                                egui::Color32::from_rgb(190, 40, 40)
+                            };
+                            ui.colored_label(color, msg);
+                        }
+                        if let Some(ref preview) = preview_opt {
+                            ui.separator();
+                            ui.label(format!(
+                                "总大小: {} B | 仅拉取尾目录: {} B | ZIP64: {} | 条目数: {}",
+                                preview.total_archive_bytes,
+                                preview.bytes_fetched,
+                                preview.is_zip64,
+                                preview.entry_count
+                            ));
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    for entry in &preview.entries {
+                                        ui.horizontal(|ui| {
+                                            ui.label(&entry.name);
+                                            ui.label(format!(
+                                                "({} B -> 压缩 {} B)",
+                                                entry.uncompressed_size, entry.compressed_size
+                                            ));
+                                            if entry.is_dir {
+                                                ui.label("[目录]");
+                                            } else if entry.is_encrypted {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(180, 110, 20),
+                                                    "[已加密]",
+                                                );
+                                            } else if ui
+                                                .add_enabled(
+                                                    !extracting,
+                                                    egui::Button::new("仅下载此文件"),
+                                                )
+                                                .clicked()
+                                            {
+                                                extract_entry = Some(entry.name.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                        ui.separator();
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                    });
+
+                self.zip_preview_url_input = url_input;
+                if do_preview {
+                    let u = self.zip_preview_url_input.clone();
+                    self.trigger_zip_preview(u);
+                }
+                if let Some(name) = extract_entry {
+                    self.trigger_zip_extract(name);
+                }
                 if close {
                     keep_open = false;
                 }
