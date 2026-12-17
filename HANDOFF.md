@@ -246,3 +246,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 
 边界：本次只解决"访客校验网关跳转"这一已确认失败模式；其它微博反爬/登录墙场景不在范围，v0.1.5 真机端到端下载仍需用户确认。
 
+## v0.2 Phase 0：仓库建立、零告警基线与 CI 实测（2026-12-17）
+
+- 工作目录：`c:\g2027work\rustcatch`，分支：`rustcatch/v0.2-chief-upgrade`（基于 `cd02a9d`，已验证与附件源码内容 0 差异）。
+- 本轮改动：清理 `crates/app/src/lib.rs`、`crates/mcp/src/{lib,main}.rs` 共 2 处编译告警，落盘通盘规划 [docs/DEVELOPMENT_PLAN_V02.md](docs/DEVELOPMENT_PLAN_V02.md)。
+- CI 实测（Run `49941786320`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **67 passed / 0 failed**，0 warnings。
+- 本地实测 CI Windows 产物：`rustcatch.exe` 7.485 MB（1.2s 启动存活，WorkingSet 110.48 MB）；`rustcatch-cli.exe` 0.454 MB（实测 `doctor/list/add/register-host` 中位耗时 6.35–7.56 ms，确认仍为假 Stub）。
+- 完整 Phase 0 交接文档：[docs/handoff/HANDOFF_PHASE_0.md](docs/handoff/HANDOFF_PHASE_0.md)。
+- 下一动作：交回规划评审后启动 Phase 1（原子持久化 + Job Object 进程树真取消 + 组件缓存 + 独立网站对话日志目录）。
+
