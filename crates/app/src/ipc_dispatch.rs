@@ -975,7 +975,7 @@ impl RustCatchDesktopApp {
                 Ok(b) => {
                     self.launch_at_startup = b;
                     self.options_launch_at_startup = b;
-                    if let Err(err) = crate::autostart::apply_windows_autostart(b) {
+                    if let Err(err) = crate::autostart::apply_os_autostart(b) {
                         return IpcResponse::err(10, ErrorCode::InternalError, err);
                     }
                 }
@@ -1719,6 +1719,7 @@ impl RustCatchDesktopApp {
             "site_dialogue_dir": self.log_store.site_dialogue_dir(),
             "task_count": self.coordinator.tasks.len(),
             "global_rate_limit_bps": self.worker.global_rate_limit(),
+            "platform": crate::autostart::detect_platform_capabilities(),
             "secrets_redacted": true,
         }))
     }

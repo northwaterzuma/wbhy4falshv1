@@ -132,8 +132,8 @@
 - `daemon stop`：保存状态并优雅退出后台核心服务（删除 `control.endpoint.json`）。
 
 ### 15. `doctor` & `register-host` —— 诊断与浏览器宿主注册
-- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
-- `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge>] [--install | --uninstall]`：输出或安装 Chrome/Edge Native Messaging 清单及 Windows `HKCU` 注册表项（无需核心服务运行即可执行）。
+- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录、当前平台桌面能力适配器（`platform.os`、`autostart_backend`、`nmh_backend`、`tray_supported`）与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
+- `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge|chromium|firefox>] [--install | --uninstall]`：输出或安装 Chrome/Edge/Chromium/Firefox Native Messaging 清单（Windows 写 `HKCU` 注册表；macOS 写 `~/Library/Application Support/.../NativeMessagingHosts/`；Linux 写 `$XDG_CONFIG_HOME` / `~/.mozilla/native-messaging-hosts/`，Firefox 自动使用 `allowed_extensions` 格式，无需核心服务运行即可执行）。
 
 ---
 

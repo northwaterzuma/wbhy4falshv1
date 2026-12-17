@@ -1,6 +1,9 @@
-//! Windows 开机自启注册表（HKCU\Software\Microsoft\Windows\CurrentVersion\Run）管理。
+//! 跨平台开机自启与浏览器 Native Messaging Host 注册/路径管理。
+//! - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 与 Chrome/Edge/Chromium/Firefox `HKCU` 注册表；
+//! - macOS: `~/Library/LaunchAgents/com.rustcatch.app.plist` 与 `~/Library/Application Support/.../NativeMessagingHosts/`；
+//! - Linux: `$XDG_CONFIG_HOME/autostart/rustcatch.desktop` 与 `.config/.../NativeMessagingHosts/` / `~/.mozilla/native-messaging-hosts/`。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const AUTOSTART_VALUE_NAME: &str = "RustCatch";
@@ -8,6 +11,351 @@ pub const CHROME_NMH_SUBKEY: &str =
     r"Software\Google\Chrome\NativeMessagingHosts\com.rustcatch.bridge";
 pub const EDGE_NMH_SUBKEY: &str =
     r"Software\Microsoft\Edge\NativeMessagingHosts\com.rustcatch.bridge";
+pub const CHROMIUM_NMH_SUBKEY: &str =
+    r"Software\Chromium\NativeMessagingHosts\com.rustcatch.bridge";
+pub const FIREFOX_NMH_SUBKEY: &str =
+    r"Software\Mozilla\NativeMessagingHosts\com.rustcatch.bridge";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetOs {
+    Windows,
+    MacOs,
+    Linux,
+}
+
+impl TargetOs {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::MacOs => "macos",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.rustcatch.app";
+pub const LINUX_AUTOSTART_DESKTOP_FILE: &str = "rustcatch.desktop";
+pub const NMH_MANIFEST_FILENAME: &str = "com.rustcatch.bridge.json";
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Returns the macOS user LaunchAgent plist path under `$HOME`.
+pub fn macos_launch_agent_path(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("LaunchAgents")
+        .join(format!("{}.plist", MACOS_LAUNCH_AGENT_LABEL))
+}
+
+/// Renders a valid macOS LaunchAgent XML property list for RustCatch.
+pub fn render_macos_launch_agent_plist(exe_path: &Path, start_minimized: bool) -> String {
+    let exe_escaped = xml_escape(&exe_path.to_string_lossy());
+    let min_arg = if start_minimized {
+        "\n        <string>--start-minimized</string>"
+    } else {
+        ""
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+    <key>Label</key>\n\
+    <string>{}</string>\n\
+    <key>ProgramArguments</key>\n\
+    <array>\n\
+        <string>{}</string>{}\n\
+    </array>\n\
+    <key>RunAtLoad</key>\n\
+    <true/>\n\
+</dict>\n\
+</plist>\n",
+        MACOS_LAUNCH_AGENT_LABEL, exe_escaped, min_arg
+    )
+}
+
+/// Writes or removes a macOS LaunchAgent plist at `plist_path`.
+pub fn set_macos_autostart_at(
+    plist_path: &Path,
+    enabled: bool,
+    exe_path: Option<&Path>,
+) -> Result<bool, String> {
+    if enabled {
+        let exe = match exe_path {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_exe()
+                .map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?,
+        };
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 LaunchAgents 目录失败: {}", e))?;
+        }
+        let xml = render_macos_launch_agent_plist(&exe, true);
+        std::fs::write(plist_path, xml)
+            .map_err(|e| format!("写入 LaunchAgent plist 失败: {}", e))?;
+        Ok(true)
+    } else {
+        if plist_path.exists() {
+            std::fs::remove_file(plist_path)
+                .map_err(|e| format!("移除 LaunchAgent plist 失败: {}", e))?;
+        }
+        Ok(false)
+    }
+}
+
+/// Queries an existing macOS LaunchAgent plist and returns its primary executable `<string>`.
+pub fn query_macos_autostart_at(plist_path: &Path) -> Result<Option<String>, String> {
+    if !plist_path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(plist_path)
+        .map_err(|e| format!("读取 LaunchAgent plist 失败: {}", e))?;
+    if !content.contains("<key>RunAtLoad</key>") || !content.contains("<true/>") {
+        return Ok(None);
+    }
+    if let Some(arr_idx) = content.find("<array>") {
+        let tail = &content[arr_idx..];
+        if let Some(s_start) = tail.find("<string>") {
+            let after = &tail[s_start + "<string>".len()..];
+            if let Some(s_end) = after.find("</string>") {
+                return Ok(Some(
+                    after[..s_end]
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'"),
+                ));
+            }
+        }
+    }
+    Ok(Some(MACOS_LAUNCH_AGENT_LABEL.to_string()))
+}
+
+/// Returns the Linux XDG autostart `.desktop` path.
+pub fn linux_autostart_desktop_path(xdg_config_home: Option<&Path>, home: &Path) -> PathBuf {
+    let base = xdg_config_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"));
+    base.join("autostart").join(LINUX_AUTOSTART_DESKTOP_FILE)
+}
+
+/// Renders an XDG Desktop Entry for Linux autostart.
+pub fn render_linux_autostart_desktop(exe_path: &Path, start_minimized: bool) -> String {
+    let cmd = format_autostart_command(exe_path, start_minimized);
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.0\n\
+Name=RustCatch\n\
+Comment=RustCatch Download Manager\n\
+Exec={}\n\
+Terminal=false\n\
+X-GNOME-Autostart-enabled=true\n",
+        cmd
+    )
+}
+
+/// Writes or removes a Linux XDG `.desktop` autostart entry at `desktop_path`.
+pub fn set_linux_autostart_at(
+    desktop_path: &Path,
+    enabled: bool,
+    exe_path: Option<&Path>,
+) -> Result<bool, String> {
+    if enabled {
+        let exe = match exe_path {
+            Some(p) => p.to_path_buf(),
+            None => std::env::current_exe()
+                .map_err(|e| format!("无法获取当前可执行文件路径: {}", e))?,
+        };
+        if let Some(parent) = desktop_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建 XDG autostart 目录失败: {}", e))?;
+        }
+        let content = render_linux_autostart_desktop(&exe, true);
+        std::fs::write(desktop_path, content)
+            .map_err(|e| format!("写入 XDG autostart 文件失败: {}", e))?;
+        Ok(true)
+    } else {
+        if desktop_path.exists() {
+            std::fs::remove_file(desktop_path)
+                .map_err(|e| format!("移除 XDG autostart 文件失败: {}", e))?;
+        }
+        Ok(false)
+    }
+}
+
+/// Queries an existing Linux `.desktop` autostart entry and returns its `Exec=` command.
+pub fn query_linux_autostart_at(desktop_path: &Path) -> Result<Option<String>, String> {
+    if !desktop_path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(desktop_path)
+        .map_err(|e| format!("读取 XDG autostart 文件失败: {}", e))?;
+    for line in content.lines() {
+        if let Some(val) = line.strip_prefix("Exec=") {
+            return Ok(Some(val.trim().to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves per-OS Native Messaging Host manifest file paths for Chrome/Edge/Chromium/Firefox.
+/// On Windows, Native Messaging registration uses HKCU registry subkeys pointing to one manifest,
+/// so this returns filesystem locations specifically for `MacOs` and `Linux`.
+pub fn native_host_manifest_paths(
+    os: TargetOs,
+    browser: &str,
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+) -> Vec<(&'static str, PathBuf)> {
+    let want = |name: &str| browser == "all" || browser == name;
+    match os {
+        TargetOs::Windows => Vec::new(),
+        TargetOs::MacOs => {
+            let support = home.join("Library").join("Application Support");
+            let mut out = Vec::new();
+            if want("chrome") {
+                out.push((
+                    "chrome",
+                    support
+                        .join("Google")
+                        .join("Chrome")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            if want("edge") {
+                out.push((
+                    "edge",
+                    support
+                        .join("Microsoft Edge")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            if want("chromium") {
+                out.push((
+                    "chromium",
+                    support
+                        .join("Chromium")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            if want("firefox") {
+                out.push((
+                    "firefox",
+                    support
+                        .join("Mozilla")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            out
+        }
+        TargetOs::Linux => {
+            let cfg_root = xdg_config_home
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".config"));
+            let mut out = Vec::new();
+            if want("chrome") {
+                out.push((
+                    "chrome",
+                    cfg_root
+                        .join("google-chrome")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            if want("edge") {
+                out.push((
+                    "edge",
+                    cfg_root
+                        .join("microsoft-edge")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            if want("chromium") {
+                out.push((
+                    "chromium",
+                    cfg_root
+                        .join("chromium")
+                        .join("NativeMessagingHosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            if want("firefox") {
+                out.push((
+                    "firefox",
+                    home.join(".mozilla")
+                        .join("native-messaging-hosts")
+                        .join(NMH_MANIFEST_FILENAME),
+                ));
+            }
+            out
+        }
+    }
+}
+
+/// Reports truthful current-OS desktop capability adapters for `doctor` and verification.
+pub fn detect_platform_capabilities() -> serde_json::Value {
+    let os = TargetOs::current();
+    let (autostart_backend, nmh_backend, tray_backend, open_reveal_backend, process_tree_backend) =
+        match os {
+            TargetOs::Windows => (
+                "windows_hkcu_run",
+                "windows_hkcu_native_messaging_hosts",
+                "win32_shell_notify_icon",
+                "windows_explorer_start",
+                "windows_job_object_kill_tree",
+            ),
+            TargetOs::MacOs => (
+                "macos_launch_agent_plist",
+                "macos_application_support_json",
+                "unimplemented_non_windows",
+                "macos_open_finder",
+                "unix_process_group_sigterm_sigkill",
+            ),
+            TargetOs::Linux => (
+                "linux_xdg_autostart_desktop",
+                "linux_xdg_config_and_mozilla_json",
+                "unimplemented_non_windows",
+                "linux_xdg_open",
+                "unix_process_group_sigterm_sigkill",
+            ),
+        };
+    serde_json::json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "autostart_backend": autostart_backend,
+        "nmh_backend": nmh_backend,
+        "tray_backend": tray_backend,
+        "tray_supported": cfg!(windows),
+        "open_reveal_backend": open_reveal_backend,
+        "process_tree_backend": process_tree_backend,
+        "credential_redaction": true,
+        "cjk_font_bundled": true,
+    })
+}
 
 /// 构造开机自启命令行（引号包裹可执行路径，可附带 `--start-minimized`）。
 pub fn format_autostart_command(exe_path: &Path, start_minimized: bool) -> String {
@@ -340,18 +688,72 @@ pub use win_reg::{
     set_registry_autostart_at,
 };
 
-/// 将 RustCatch 开机自启配置写入或移除 `HKCU\...\Run`。
-pub fn apply_windows_autostart(enabled: bool) -> Result<bool, String> {
+/// Cross-platform OS autostart toggle (`HKCU\...\Run` on Windows, LaunchAgent on macOS, XDG `.desktop` on Linux).
+pub fn apply_os_autostart(enabled: bool) -> Result<bool, String> {
     if registry_writes_disabled() {
         return Ok(enabled);
     }
-    set_registry_autostart_at(WINDOWS_RUN_SUBKEY, AUTOSTART_VALUE_NAME, enabled, None)
+    #[cfg(windows)]
+    {
+        return set_registry_autostart_at(WINDOWS_RUN_SUBKEY, AUTOSTART_VALUE_NAME, enabled, None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Missing HOME environment variable for macOS LaunchAgent".to_string())?;
+        let plist = macos_launch_agent_path(&home);
+        return set_macos_autostart_at(&plist, enabled, None);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Missing HOME environment variable for Linux XDG autostart".to_string())?;
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        let desktop = linux_autostart_desktop_path(xdg.as_deref(), &home);
+        set_linux_autostart_at(&desktop, enabled, None)
+    }
 }
 
-/// 查询当前 `HKCU\...\Run\RustCatch` 是否已开启。
+/// Queries whether OS autostart is currently registered on the running OS.
+pub fn is_os_autostart_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        return matches!(
+            query_registry_autostart_at(WINDOWS_RUN_SUBKEY, AUTOSTART_VALUE_NAME),
+            Ok(Some(_))
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return false;
+        };
+        return matches!(
+            query_macos_autostart_at(&macos_launch_agent_path(&home)),
+            Ok(Some(_))
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return false;
+        };
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        matches!(
+            query_linux_autostart_at(&linux_autostart_desktop_path(xdg.as_deref(), &home)),
+            Ok(Some(_))
+        )
+    }
+}
+
+/// 将 RustCatch 开机自启配置写入或移除系统启动项（保留旧函数名兼容调用方）。
+pub fn apply_windows_autostart(enabled: bool) -> Result<bool, String> {
+    apply_os_autostart(enabled)
+}
+
+/// 查询当前系统开机自启是否已开启（保留旧函数名兼容调用方）。
 pub fn is_windows_autostart_enabled() -> bool {
-    matches!(
-        query_registry_autostart_at(WINDOWS_RUN_SUBKEY, AUTOSTART_VALUE_NAME),
-        Ok(Some(_))
-    )
+    is_os_autostart_enabled()
 }

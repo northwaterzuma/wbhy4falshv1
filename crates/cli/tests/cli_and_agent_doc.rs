@@ -282,3 +282,37 @@ fn windows_arg_quoting_handles_spaces_quotes_and_trailing_slashes() {
         r#""say \"hello\"\\""#
     );
 }
+
+#[test]
+fn firefox_native_host_manifest_and_cross_platform_browser_flags() {
+    use rustcatch_cli::generate_firefox_native_host_manifest;
+
+    let manifest = generate_firefox_native_host_manifest(
+        "/usr/local/bin/rustcatch-nmhost",
+        &["rustcatch@example.org".to_string()],
+    );
+    assert_eq!(manifest["name"], "com.rustcatch.bridge");
+    assert_eq!(manifest["type"], "stdio");
+    assert_eq!(manifest["path"], "/usr/local/bin/rustcatch-nmhost");
+    assert_eq!(
+        manifest["allowed_extensions"],
+        serde_json::json!(["rustcatch@example.org"])
+    );
+    assert!(manifest.get("allowed_origins").is_none());
+
+    let cmd = build_cli_command();
+    let reg = cmd
+        .find_subcommand("register-host")
+        .expect("register-host subcommand");
+    let browser_arg = reg
+        .get_arguments()
+        .find(|a| a.get_id() == "browser")
+        .expect("browser arg");
+    let vals: Vec<String> = browser_arg
+        .get_possible_values()
+        .into_iter()
+        .map(|pv| pv.get_name().to_string())
+        .collect();
+    assert!(vals.iter().any(|v| v == "chromium"));
+    assert!(vals.iter().any(|v| v == "firefox"));
+}

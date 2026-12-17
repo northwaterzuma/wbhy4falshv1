@@ -1713,7 +1713,7 @@ impl RustCatchDesktopApp {
         self.launch_at_startup = launch_at_startup;
         let mut startup_err: Option<String> = None;
         if self.state_store.is_some() && startup_changed {
-            if let Err(err) = crate::autostart::apply_windows_autostart(launch_at_startup) {
+            if let Err(err) = crate::autostart::apply_os_autostart(launch_at_startup) {
                 self.log_store.append_daemon("error", "autostart", &err);
                 startup_err = Some(err);
             }
