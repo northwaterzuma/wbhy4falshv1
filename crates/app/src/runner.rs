@@ -1,23 +1,84 @@
-//! Background media worker pool with bounded concurrency, cross-platform process-tree cancellation,
-//! cached component verification, and redacted site-dialogue JSONL logging.
+//! Dual-engine background download worker pool:
+//! - Direct HTTP/HTTPS URLs route to the native multi-segment `mdm_engine::transfer` engine.
+//! - Video-site pages / HLS / DASH / MediaIntent tasks route to controlled `yt-dlp + Deno + FFmpeg`.
+//! Both engines share `SharedRateLimiter`, bounded concurrency, process-tree cancellation,
+//! and full redacted JSONL logging into `logs/site-dialogue/`.
 
 use crate::process_tree::{ChildWaitOutcome, ManagedChild};
 use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
+use mdm_engine::{
+    SharedRateLimiter, TransferConfig, execute_http_download,
+};
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
 use mdm_tools::{
     ComponentLockManifest, ComponentVerificationCache, build_ytdlp_command, classify_ytdlp_stderr,
-    extract_weibo_visitor_target,
+    extract_weibo_visitor_target, parse_ytdlp_progress_line,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use url::Url;
 
 const COMPONENT_LOCK_JSON: &str = include_str!("../../../COMPONENT_LOCK.json");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownloadEngineMode {
+    #[default]
+    Auto,
+    NativeHttp,
+    YtDlp,
+}
+
+/// Routes media sites / HLS / DASH / MediaIntent URLs to `ytdlp`, and ordinary direct links to `native_http`.
+pub fn select_download_engine(
+    raw_url: &str,
+    media_intent: Option<&MediaIntent>,
+    mode: DownloadEngineMode,
+) -> &'static str {
+    match mode {
+        DownloadEngineMode::NativeHttp => return "native_http",
+        DownloadEngineMode::YtDlp => return "ytdlp",
+        DownloadEngineMode::Auto => {}
+    }
+    if media_intent.is_some() {
+        return "ytdlp";
+    }
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return "native_http";
+    };
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd") {
+        return "ytdlp";
+    }
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    const MEDIA_HOSTS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "bilibili.com",
+        "b23.tv",
+        "weibo.com",
+        "t.cn",
+        "twitter.com",
+        "x.com",
+        "vimeo.com",
+        "twitch.tv",
+        "tiktok.com",
+        "douyin.com",
+    ];
+    if MEDIA_HOSTS
+        .iter()
+        .any(|mh| host == *mh || host.ends_with(&format!(".{}", mh)))
+    {
+        "ytdlp"
+    } else {
+        "native_http"
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct StartRequest {
@@ -27,6 +88,8 @@ pub struct StartRequest {
     pub file_name_hint: String,
     pub output_dir: Option<String>,
     pub media_intent: Option<MediaIntent>,
+    pub engine_mode: DownloadEngineMode,
+    pub max_connections: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -39,10 +102,13 @@ pub enum WorkerEvent {
         task_id: String,
         attempt_id: String,
         bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
     },
     Completed {
         task_id: String,
         attempt_id: String,
+        final_path: Option<String>,
     },
     Cancelled {
         task_id: String,
@@ -70,13 +136,14 @@ struct DispatcherState {
 pub struct WorkerHandle {
     state: Arc<(Mutex<DispatcherState>, Condvar)>,
     event_tx: Sender<WorkerEvent>,
+    rate_limiter: SharedRateLimiter,
+    rate_limit_bps: Arc<AtomicU64>,
 }
 
 impl WorkerHandle {
     pub fn start(&self, request: StartRequest) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap();
-        // Replace any stale queued request for the same task_id
         guard.pending.retain(|(r, _)| r.task_id != request.task_id);
         guard
             .pending
@@ -85,7 +152,7 @@ impl WorkerHandle {
     }
 
     /// Cancels an active or queued task attempt.
-    /// Running tasks have their entire child process tree terminated within <= 500ms.
+    /// Native HTTP tasks stop and flush checkpoints; yt-dlp tasks terminate their process tree within <= 500ms.
     pub fn cancel(&self, task_id: &str) -> bool {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap();
@@ -103,6 +170,15 @@ impl WorkerHandle {
             return true;
         }
         false
+    }
+
+    pub fn set_global_rate_limit(&self, bytes_per_sec: u64) {
+        self.rate_limit_bps.store(bytes_per_sec, Ordering::Relaxed);
+        self.rate_limiter.set_rate(bytes_per_sec);
+    }
+
+    pub fn global_rate_limit(&self) -> u64 {
+        self.rate_limit_bps.load(Ordering::Relaxed)
     }
 }
 
@@ -129,12 +205,23 @@ pub fn spawn_worker_with_config(
         Condvar::new(),
     ));
     let cache = Arc::new(ComponentVerificationCache::new());
+    let rate_limiter = SharedRateLimiter::new(0);
+    let rate_limit_bps = Arc::new(AtomicU64::new(0));
+    let tokio_rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("create shared tokio runtime for worker pool"),
+    );
 
     for _ in 0..concurrency {
         let worker_state = Arc::clone(&state);
         let worker_tx = event_tx.clone();
         let worker_logs = Arc::clone(&log_store);
         let worker_cache = Arc::clone(&cache);
+        let worker_limiter = rate_limiter.clone();
+        let worker_rt = Arc::clone(&tokio_rt);
         thread::spawn(move || {
             let (lock, cvar) = &*worker_state;
             loop {
@@ -162,6 +249,8 @@ pub fn spawn_worker_with_config(
                     &worker_tx,
                     &worker_logs,
                     &worker_cache,
+                    &worker_limiter,
+                    &worker_rt,
                     &cancel_flag,
                 );
 
@@ -175,7 +264,15 @@ pub fn spawn_worker_with_config(
         });
     }
 
-    (WorkerHandle { state, event_tx }, event_rx)
+    (
+        WorkerHandle {
+            state,
+            event_tx,
+            rate_limiter,
+            rate_limit_bps,
+        },
+        event_rx,
+    )
 }
 
 fn log(event_tx: &Sender<WorkerEvent>, task_id: &str, message: impl Into<String>) {
@@ -280,12 +377,12 @@ fn probe_has_audio(ffprobe: &Path, file: &Path) -> bool {
 }
 
 /// Verifies the merged output, removes yt-dlp fragments kept by `--keep-video`,
-/// and returns a human-readable completion line with the final absolute path.
+/// and returns `(summary_line, final_path)`.
 fn finalize_output(
     out_dir: &Path,
     file_name_hint: &str,
     ffprobe: &Path,
-) -> Result<String, String> {
+) -> Result<(String, PathBuf), String> {
     let stem = output_stem(file_name_hint);
     let entries = std::fs::read_dir(out_dir)
         .map_err(|err| format!("读取输出目录失败: {}", err))?;
@@ -322,34 +419,139 @@ fn finalize_output(
             removed += 1;
         }
     }
-    Ok(format!(
+    let summary = format!(
         "下载完成: {} | 音轨: {} | 已清理 {} 个中间文件",
         final_path.display(),
         if has_audio { "有" } else { "无" },
         removed
-    ))
+    );
+    Ok((summary, final_path))
 }
 
-fn parse_downloaded_bytes(line: &str) -> Option<u64> {
-    let body = line.split_once("] ").map(|(_, rest)| rest).unwrap_or(line);
-    for token in body.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
-        for (suffix, factor) in [
-            ("gib", 1024.0 * 1024.0 * 1024.0),
-            ("mib", 1024.0 * 1024.0),
-            ("kib", 1024.0),
-            ("gb", 1000.0 * 1000.0 * 1000.0),
-            ("mb", 1000.0 * 1000.0),
-            ("kb", 1000.0),
-        ] {
-            if let Some(number) = lower.strip_suffix(suffix) {
-                if let Ok(value) = number.parse::<f64>() {
-                    return Some((value * factor) as u64);
-                }
-            }
+fn handle_native_http_request(
+    request: StartRequest,
+    event_tx: &Sender<WorkerEvent>,
+    log_store: &Arc<SiteLogStore>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "http_native",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Native HTTP multi-segment transfer starting".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
+    let root = install_root();
+    let out_dir = resolve_output_dir(request.output_dir.as_deref(), &root);
+    let mut cfg = TransferConfig::new(
+        request.task_id.clone(),
+        request.page_url.clone(),
+        out_dir.clone(),
+        request.file_name_hint.clone(),
+    );
+    cfg.max_connections = request.max_connections.clamp(1, 16);
+
+    log(
+        event_tx,
+        &request.task_id,
+        format!(
+            "启动原生 HTTP 多段引擎 (并发连接={})，保存目录: {}",
+            cfg.max_connections,
+            out_dir.display()
+        ),
+    );
+
+    let prog_tx = event_tx.clone();
+    let prog_task_id = request.task_id.clone();
+    let prog_attempt_id = request.attempt_id.clone();
+    let dialogue_cb = Arc::clone(&dialogue);
+
+    let outcome = tokio_rt.block_on(execute_http_download(
+        cfg,
+        rate_limiter.clone(),
+        Arc::clone(cancel_flag),
+        move |p| {
+            let _ = prog_tx.send(WorkerEvent::Progress {
+                task_id: prog_task_id.clone(),
+                attempt_id: prog_attempt_id.clone(),
+                bytes: p.bytes_received,
+                total_bytes: p.total_bytes,
+                speed_bps: p.speed_bps,
+            });
+        },
+        move |rec| {
+            dialogue_cb.record(
+                &rec.event,
+                SiteDialogueDetails {
+                    method: rec.method,
+                    url: Some(rec.url),
+                    segment_id: rec.segment_id,
+                    status_code: rec.status_code,
+                    req_headers: rec.req_headers,
+                    resp_headers: rec.resp_headers,
+                    latency_ms: rec.latency_ms,
+                    bytes_transferred: rec.bytes_transferred,
+                    body_preview: None,
+                    error_code: rec.error_code,
+                    hint_for_ai: rec.hint_for_ai,
+                },
+            );
+        },
+    ));
+
+    match outcome {
+        Ok(res) => {
+            let final_str = res.final_path.to_string_lossy().to_string();
+            let sha_prefix: String = res.sha256.chars().take(12).collect();
+            let summary = format!(
+                "原生 HTTP 下载完成: {} | {} B | 多段={} | 断点续传={} B | SHA256={}...",
+                final_str,
+                res.bytes_received,
+                res.used_multi_segment,
+                res.resumed_from_bytes,
+                sha_prefix
+            );
+            log(event_tx, &request.task_id, summary.clone());
+            dialogue.finish("completed", None, Some(&summary));
+            let _ = event_tx.send(WorkerEvent::Completed {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+                final_path: Some(final_str),
+            });
+        }
+        Err(err) if err.code == ErrorCode::Cancelled => {
+            dialogue.finish("cancelled", Some("Cancelled"), Some(&err.message));
+            log(event_tx, &request.task_id, "原生 HTTP 任务已暂停并保存断点");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+        }
+        Err(err) => {
+            let code_str = format!("{:?}", err.code);
+            dialogue.finish("failed", Some(&code_str), Some(&err.message));
+            log(event_tx, &request.task_id, format!("{}: {}", code_str, err.message));
+            fail(event_tx, &request.task_id, &request.attempt_id, err);
         }
     }
-    None
 }
 
 enum RunOnceOutcome {
@@ -366,8 +568,27 @@ fn handle_request(
     event_tx: &Sender<WorkerEvent>,
     log_store: &Arc<SiteLogStore>,
     cache: &Arc<ComponentVerificationCache>,
+    rate_limiter: &SharedRateLimiter,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
     cancel_flag: &Arc<AtomicBool>,
 ) {
+    let engine = select_download_engine(
+        &request.page_url,
+        request.media_intent.as_ref(),
+        request.engine_mode,
+    );
+    if engine == "native_http" {
+        handle_native_http_request(
+            request,
+            event_tx,
+            log_store,
+            rate_limiter,
+            tokio_rt,
+            cancel_flag,
+        );
+        return;
+    }
+
     let dialogue = Arc::new(log_store.open_attempt(
         &request.task_id,
         &request.attempt_id,
@@ -404,11 +625,7 @@ fn handle_request(
     let manifest = match load_manifest(&root) {
         Ok(manifest) => manifest,
         Err(error) => {
-            dialogue.finish(
-                "failed",
-                Some("InternalError"),
-                Some(&error.message),
-            );
+            dialogue.finish("failed", Some("InternalError"), Some(&error.message));
             log(event_tx, &request.task_id, error.message.clone());
             fail(event_tx, &request.task_id, &request.attempt_id, error);
             return;
@@ -564,6 +781,16 @@ fn handle_request(
                         break;
                     }
                 };
+                if let Some(prog) = parse_ytdlp_progress_line(&line) {
+                    let _ = stdout_tx.send(WorkerEvent::Progress {
+                        task_id: stdout_task_id.clone(),
+                        attempt_id: stdout_attempt_id.clone(),
+                        bytes: prog.downloaded_bytes,
+                        total_bytes: prog.total_bytes,
+                        speed_bps: prog.speed_bps,
+                    });
+                    continue;
+                }
                 dialogue_out.record(
                     "ytdlp_stdout",
                     SiteDialogueDetails {
@@ -572,13 +799,6 @@ fn handle_request(
                     },
                 );
                 log(&stdout_tx, &stdout_task_id, line.clone());
-                if let Some(bytes) = parse_downloaded_bytes(&line) {
-                    let _ = stdout_tx.send(WorkerEvent::Progress {
-                        task_id: stdout_task_id.clone(),
-                        attempt_id: stdout_attempt_id.clone(),
-                        bytes,
-                    });
-                }
                 stdout_lines.push(line);
             }
             stdout_lines
@@ -722,8 +942,8 @@ fn handle_request(
     };
 
     if success {
-        match finalize_output(&out_dir, &request.file_name_hint, &ffprobe_bin) {
-            Ok(summary) => {
+        let final_path = match finalize_output(&out_dir, &request.file_name_hint, &ffprobe_bin) {
+            Ok((summary, path)) => {
                 dialogue.record(
                     "finalize",
                     SiteDialogueDetails {
@@ -732,6 +952,7 @@ fn handle_request(
                     },
                 );
                 log(event_tx, &request.task_id, summary);
+                Some(path.to_string_lossy().to_string())
             }
             Err(error) => {
                 dialogue.record(
@@ -746,12 +967,14 @@ fn handle_request(
                     &request.task_id,
                     format!("成品校验提示: {}", error),
                 );
+                None
             }
-        }
+        };
         dialogue.finish("completed", None, Some("Download completed"));
         let _ = event_tx.send(WorkerEvent::Completed {
             task_id: request.task_id.clone(),
             attempt_id: request.attempt_id.clone(),
+            final_path,
         });
     } else {
         let (_, error) = classify_ytdlp_stderr(&stderr_text);
@@ -788,6 +1011,8 @@ mod tests {
             file_name_hint: "youtube_l7sCL3geF0U.mp4".to_string(),
             output_dir: None,
             media_intent: None,
+            engine_mode: DownloadEngineMode::Auto,
+            max_connections: 8,
         });
 
         let mut failure = None;
@@ -827,6 +1052,8 @@ mod tests {
             file_name_hint: "youtube_x.mp4".into(),
             output_dir: None,
             media_intent: None,
+            engine_mode: DownloadEngineMode::Auto,
+            max_connections: 8,
         };
         assert_eq!(
             output_template(&request, &resolved),
@@ -856,7 +1083,7 @@ mod tests {
         std::fs::write(root.join(format!("{}.webm", stem)), b"merged").unwrap();
         std::fs::write(root.join("unrelated.txt"), b"keep").unwrap();
 
-        let summary = finalize_output(
+        let (summary, final_path) = finalize_output(
             &root,
             "youtube_x.mp4",
             Path::new("C:/nonexistent/ffprobe.exe"),
@@ -864,6 +1091,7 @@ mod tests {
         .expect("finalize must find merged output");
         assert!(summary.contains("音轨: 无"), "summary={}", summary);
         assert!(summary.contains("已清理 2 个中间文件"), "summary={}", summary);
+        assert_eq!(final_path, root.join("youtube_x.webm"));
         assert!(!root.join(format!("{}.f399.mp4", stem)).exists());
         assert!(!root.join(format!("{}.f251.webm", stem)).exists());
         assert!(root.join(format!("{}.webm", stem)).exists());

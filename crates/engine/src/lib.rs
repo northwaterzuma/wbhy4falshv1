@@ -6,6 +6,7 @@ pub mod http_validator;
 pub mod planner;
 pub mod rate_limiter;
 pub mod state;
+pub mod transfer;
 pub mod zip_preview;
 
 pub use auth::*;
@@ -16,4 +17,5 @@ pub use http_validator::*;
 pub use planner::*;
 pub use rate_limiter::*;
 pub use state::*;
+pub use transfer::*;
 pub use zip_preview::*;

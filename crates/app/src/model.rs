@@ -27,6 +27,8 @@ pub struct TaskRecord {
     pub last_seq: u64,
     pub bytes_received: u64,
     pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub speed_bps: u64,
     pub size_kind: SizeKind,
     pub media_intent: Option<MediaIntent>,
     pub context_ref: Option<String>,
@@ -117,6 +119,7 @@ impl TaskRecord {
             last_seq: 0,
             bytes_received: 0,
             total_bytes: None,
+            speed_bps: 0,
             size_kind: SizeKind::Unknown,
             media_intent,
             context_ref,

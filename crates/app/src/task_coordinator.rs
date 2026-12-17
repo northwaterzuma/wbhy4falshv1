@@ -679,6 +679,7 @@ impl TaskCoordinator {
                     return BrowserBridgeResponse::error(request_id, ErrorCode::InvalidState, "Cannot pause terminal task", false, None);
                 }
                 task.state = TaskState::Paused;
+                task.speed_bps = 0;
                 task.revision += 1;
             }
             ControlOp::Resume | ControlOp::Retry => {
@@ -706,6 +707,7 @@ impl TaskCoordinator {
                 task.state = TaskState::Cancelled;
                 task.phase = None;
                 task.attempt_id = None;
+                task.speed_bps = 0;
                 task.revision += 1;
             }
             ControlOp::RemoveRecord => {
@@ -804,6 +806,72 @@ impl TaskCoordinator {
         Ok((task.revision, task.last_seq))
     }
 
+    /// Updates progress metrics (bytes, optional total size, and instant speed) without bumping revision.
+    pub fn apply_worker_progress_meta(
+        &mut self,
+        task_id: &str,
+        attempt_id: &str,
+        new_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_bps: u64,
+    ) -> Result<(u64, u64), ErrorDetail> {
+        let Some(task) = self.tasks.get_mut(task_id) else {
+            return Err(ErrorDetail {
+                code: ErrorCode::NotFound,
+                message: "Task not found".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        };
+        if task.state == TaskState::Completed {
+            return Err(ErrorDetail {
+                code: ErrorCode::InvalidState,
+                message: "Completed task cannot be modified by late worker events".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if task.attempt_id.as_deref() != Some(attempt_id) {
+            return Err(ErrorDetail {
+                code: ErrorCode::RevisionConflict,
+                message: "Dropping event from stale attempt_id".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if new_bytes > task.bytes_received {
+            task.bytes_received = new_bytes;
+        }
+        if let Some(tot) = total_bytes {
+            task.total_bytes = Some(tot);
+            task.size_kind = SizeKind::Exact;
+        }
+        task.speed_bps = speed_bps;
+        task.last_seq += 1;
+        Ok((task.revision, task.last_seq))
+    }
+
+    /// Marks the task completed and records the committed disk artifact path.
+    pub fn mark_task_completed_with_artifact(
+        &mut self,
+        task_id: &str,
+        attempt_id: &str,
+        final_bytes: u64,
+        final_path: Option<&str>,
+    ) -> Result<(u64, u64), ErrorDetail> {
+        let (rev, seq) = self.apply_worker_event(task_id, attempt_id, final_bytes, true)?;
+        if let Some(task) = self.tasks.get_mut(task_id) {
+            task.speed_bps = 0;
+            if let Some(path) = final_path.map(str::trim).filter(|p| !p.is_empty()) {
+                let path_str = path.to_string();
+                if !task.owned_artifact_paths.contains(&path_str) {
+                    task.owned_artifact_paths.push(path_str);
+                }
+            }
+        }
+        Ok((rev, seq))
+    }
+
     /// Marks the active attempt as failed after the worker reports a terminal error.
     /// Stale attempts and terminal tasks are ignored so late events cannot corrupt state.
     pub fn mark_task_failed(
@@ -839,6 +907,7 @@ impl TaskCoordinator {
         }
         task.state = TaskState::Failed;
         task.phase = None;
+        task.speed_bps = 0;
         task.reason = Some(error.message.clone());
         task.error_code = Some(format!("{:?}", error.code));
         task.revision += 1;

@@ -109,3 +109,43 @@ pub fn compute_track_fingerprint(video: Option<&FormatChoice>, audio: Option<&Fo
         .unwrap_or_else(|| "none".to_string());
     format!("{}|{}", v_str, a_str)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YtdlpProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+}
+
+fn parse_opt_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("na") || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u64)
+}
+
+/// Parses structured progress output produced by `--progress-template`:
+/// `RCPROG|<downloaded_bytes>|<total_bytes>|<total_bytes_estimate>|<speed>`
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtdlpProgress> {
+    let rest = line.trim().strip_prefix("RCPROG|")?;
+    let fields: Vec<&str> = rest.split('|').collect();
+    if fields.len() < 4 {
+        return None;
+    }
+    let dl = parse_opt_u64(fields[0])?;
+    let total_resolved = parse_opt_u64(fields[1]).or_else(|| parse_opt_u64(fields[2]));
+    let speed_bps = parse_opt_u64(fields[3]).unwrap_or(0);
+    Some(YtdlpProgress {
+        downloaded_bytes: dl,
+        total_bytes: total_resolved,
+        speed_bps,
+    })
+}

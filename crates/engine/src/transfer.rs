@@ -1,0 +1,1360 @@
+//! Native multi-segment HTTP/HTTPS Range download engine using `reqwest`,
+//! strict RFC 9110 `SourceValidator` / `evaluate_range_response` checks,
+//! dynamic 4 MiB tail-splitting with `generation` fencing, `SharedRateLimiter`,
+//! durable atomic checkpoints, and full HTTP site-dialogue telemetry.
+
+use crate::auth::should_forward_credentials_on_redirect;
+use crate::checkpoint::TransferCheckpoint;
+use crate::http_validator::{
+    RangeResponseDecision, SourceValidator, evaluate_range_response, parse_content_range,
+};
+use crate::planner::{ByteInterval, MIN_WORK_BLOCK_BYTES, SegmentPlanner};
+use crate::rate_limiter::SharedRateLimiter;
+use mdm_ipc::{CollisionPolicy, ErrorCode, ErrorDetail, sanitize_file_name};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+use url::Url;
+
+const MAX_REDIRECTS: usize = 10;
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const DEFAULT_CHECKPOINT_INTERVAL_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct HttpDialogueRecord {
+    pub event: String,
+    pub method: Option<String>,
+    pub url: String,
+    pub segment_id: Option<u32>,
+    pub status_code: Option<u16>,
+    pub req_headers: BTreeMap<String, String>,
+    pub resp_headers: BTreeMap<String, String>,
+    pub latency_ms: Option<u64>,
+    pub bytes_transferred: Option<u64>,
+    pub error_code: Option<String>,
+    pub hint_for_ai: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TransferProgress {
+    pub bytes_received: u64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub active_segments: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferConfig {
+    pub task_id: String,
+    pub url: String,
+    pub output_dir: PathBuf,
+    pub file_name_hint: String,
+    pub max_connections: u8,
+    pub min_block_bytes: u64,
+    pub collision_policy: CollisionPolicy,
+    pub extra_headers: BTreeMap<String, String>,
+    pub proxy_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub checkpoint_interval_bytes: u64,
+}
+
+impl TransferConfig {
+    pub fn new(
+        task_id: impl Into<String>,
+        url: impl Into<String>,
+        output_dir: PathBuf,
+        file_name_hint: impl Into<String>,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            url: url.into(),
+            output_dir,
+            file_name_hint: file_name_hint.into(),
+            max_connections: 8,
+            min_block_bytes: MIN_WORK_BLOCK_BYTES,
+            collision_policy: CollisionPolicy::Rename,
+            extra_headers: BTreeMap::new(),
+            proxy_url: None,
+            expected_sha256: None,
+            checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferResult {
+    pub final_path: PathBuf,
+    pub bytes_received: u64,
+    pub total_bytes: Option<u64>,
+    pub sha256: String,
+    pub resumed_from_bytes: u64,
+    pub used_multi_segment: bool,
+}
+
+struct ProbeOutcome {
+    effective_url: String,
+    forward_credentials: bool,
+    validator: SourceValidator,
+    supports_range: bool,
+}
+
+struct PlannerRuntime {
+    planner: SegmentPlanner,
+    validator: SourceValidator,
+    part_path: PathBuf,
+    state_path: PathBuf,
+    final_path_hint: PathBuf,
+    expected_sha256: Option<String>,
+    task_id: String,
+    generation: u64,
+    last_checkpoint_bytes: u64,
+    active_workers: usize,
+    resumed_from_bytes: u64,
+    started_at: Instant,
+    last_progress_emit: Instant,
+}
+
+fn sanitize_task_token(task_id: &str) -> String {
+    let cleaned: String = task_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(36)
+        .collect();
+    if cleaned.is_empty() {
+        "task".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, ErrorDetail> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20));
+
+    if let Some(proxy_raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(proxy_raw).map_err(|e| ErrorDetail {
+            code: ErrorCode::InvalidRequest,
+            message: format!("Invalid proxy URL '{}': {}", proxy_raw, e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder.build().map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Failed to construct HTTP client: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })
+}
+
+fn build_request_headers(
+    extra_headers: &BTreeMap<String, String>,
+    allow_credentials: bool,
+    range_header: Option<&str>,
+    if_range: Option<&str>,
+) -> (HeaderMap, BTreeMap<String, String>) {
+    let mut map = HeaderMap::new();
+    let mut logged = BTreeMap::new();
+
+    map.insert(
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_static("RustCatch/0.2"),
+    );
+    logged.insert("User-Agent".to_string(), "RustCatch/0.2".to_string());
+
+    map.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    logged.insert("Accept-Encoding".to_string(), "identity".to_string());
+
+    if let Some(r) = range_header {
+        if let Ok(val) = HeaderValue::from_str(r) {
+            map.insert(reqwest::header::RANGE, val);
+            logged.insert("Range".to_string(), r.to_string());
+        }
+    }
+    if let Some(ir) = if_range {
+        if let Ok(val) = HeaderValue::from_str(ir) {
+            map.insert(reqwest::header::IF_RANGE, val);
+            logged.insert("If-Range".to_string(), ir.to_string());
+        }
+    }
+
+    for (k, v) in extra_headers {
+        let is_cred = k.eq_ignore_ascii_case("authorization")
+            || k.eq_ignore_ascii_case("cookie")
+            || k.eq_ignore_ascii_case("proxy-authorization");
+        if is_cred && !allow_credentials {
+            continue;
+        }
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            map.insert(name, val);
+            logged.insert(k.clone(), v.clone());
+        }
+    }
+
+    (map, logged)
+}
+
+fn headers_to_map(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers.iter() {
+        if let Ok(val_str) = v.to_str() {
+            out.insert(k.as_str().to_string(), val_str.to_string());
+        }
+    }
+    out
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn map_reqwest_error(err: reqwest::Error, has_proxy: bool) -> ErrorDetail {
+    let message = if has_proxy {
+        format!(
+            "HTTP error under configured proxy (direct fallback disabled): {}",
+            err
+        )
+    } else {
+        format!("HTTP transport error: {}", err)
+    };
+    ErrorDetail {
+        code: ErrorCode::NetworkError,
+        message,
+        retryable: true,
+        retry_after_ms: Some(3_000),
+    }
+}
+
+fn classify_terminal_http_status(status: u16, headers: &HeaderMap) -> ErrorDetail {
+    let retry_after_ms = header_str(headers, "retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.saturating_mul(1000));
+    match status {
+        401 | 403 => ErrorDetail {
+            code: ErrorCode::AuthRequired,
+            message: format!("Server rejected request with HTTP {}", status),
+            retryable: false,
+            retry_after_ms: None,
+        },
+        404 | 410 => ErrorDetail {
+            code: ErrorCode::NotFound,
+            message: format!("Remote resource not found (HTTP {})", status),
+            retryable: false,
+            retry_after_ms: None,
+        },
+        429 | 503 => ErrorDetail {
+            code: ErrorCode::RateLimited,
+            message: format!("Rate limited or temporarily unavailable (HTTP {})", status),
+            retryable: true,
+            retry_after_ms: retry_after_ms.or(Some(30_000)),
+        },
+        _ => ErrorDetail {
+            code: ErrorCode::NetworkError,
+            message: format!("Unexpected HTTP status {}", status),
+            retryable: status >= 500,
+            retry_after_ms,
+        },
+    }
+}
+
+/// Sends an HTTP request while manually resolving redirects so every hop is logged
+/// and credentials (`Authorization` / `Cookie`) are stripped on cross-origin hops.
+async fn send_with_redirects<F>(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    initial_url: &str,
+    extra_headers: &BTreeMap<String, String>,
+    initial_forward_creds: bool,
+    range_header: Option<&str>,
+    if_range: Option<&str>,
+    segment_id: Option<u32>,
+    has_proxy: bool,
+    on_dialogue: &F,
+) -> Result<(reqwest::Response, String, bool), ErrorDetail>
+where
+    F: Fn(HttpDialogueRecord) + Send + Sync,
+{
+    let mut current_url = initial_url.to_string();
+    let mut forward_creds = initial_forward_creds;
+
+    for _hop in 0..=MAX_REDIRECTS {
+        let (headers, req_logged) =
+            build_request_headers(extra_headers, forward_creds, range_header, if_range);
+        on_dialogue(HttpDialogueRecord {
+            event: "http_request".to_string(),
+            method: Some(method.as_str().to_string()),
+            url: current_url.clone(),
+            segment_id,
+            status_code: None,
+            req_headers: req_logged,
+            resp_headers: BTreeMap::new(),
+            latency_ms: None,
+            bytes_transferred: None,
+            error_code: None,
+            hint_for_ai: None,
+        });
+
+        let t0 = Instant::now();
+        let resp = client
+            .request(method.clone(), &current_url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| {
+                let detail = map_reqwest_error(e, has_proxy);
+                on_dialogue(HttpDialogueRecord {
+                    event: "error".to_string(),
+                    method: Some(method.as_str().to_string()),
+                    url: current_url.clone(),
+                    segment_id,
+                    status_code: None,
+                    req_headers: BTreeMap::new(),
+                    resp_headers: BTreeMap::new(),
+                    latency_ms: Some(t0.elapsed().as_millis() as u64),
+                    bytes_transferred: None,
+                    error_code: Some(format!("{:?}", detail.code)),
+                    hint_for_ai: Some(detail.message.clone()),
+                });
+                detail
+            })?;
+
+        let status = resp.status().as_u16();
+        let resp_logged = headers_to_map(resp.headers());
+        let latency_ms = t0.elapsed().as_millis() as u64;
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = header_str(resp.headers(), "location") else {
+                return Err(ErrorDetail {
+                    code: ErrorCode::NetworkError,
+                    message: format!("HTTP {} redirect missing Location header", status),
+                    retryable: false,
+                    retry_after_ms: None,
+                });
+            };
+            let base = Url::parse(&current_url).map_err(|e| ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: format!("Invalid URL '{}': {}", current_url, e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            let resolved = base.join(loc.trim()).map_err(|e| ErrorDetail {
+                code: ErrorCode::NetworkError,
+                message: format!("Invalid redirect Location '{}': {}", loc, e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            let next_url = resolved.to_string();
+            let same_origin = should_forward_credentials_on_redirect(&current_url, &next_url);
+            forward_creds = forward_creds && same_origin;
+
+            on_dialogue(HttpDialogueRecord {
+                event: "redirect".to_string(),
+                method: Some(method.as_str().to_string()),
+                url: next_url.clone(),
+                segment_id,
+                status_code: Some(status),
+                req_headers: BTreeMap::new(),
+                resp_headers: resp_logged,
+                latency_ms: Some(latency_ms),
+                bytes_transferred: None,
+                error_code: None,
+                hint_for_ai: Some(if same_origin {
+                    "Same-origin redirect".to_string()
+                } else {
+                    "Cross-origin redirect: stripped Authorization/Cookie".to_string()
+                }),
+            });
+
+            current_url = next_url;
+            continue;
+        }
+
+        on_dialogue(HttpDialogueRecord {
+            event: "http_response".to_string(),
+            method: Some(method.as_str().to_string()),
+            url: current_url.clone(),
+            segment_id,
+            status_code: Some(status),
+            req_headers: BTreeMap::new(),
+            resp_headers: resp_logged,
+            latency_ms: Some(latency_ms),
+            bytes_transferred: None,
+            error_code: if status >= 400 {
+                Some(format!("HTTP_{}", status))
+            } else {
+                None
+            },
+            hint_for_ai: None,
+        });
+
+        return Ok((resp, current_url, forward_creds));
+    }
+
+    Err(ErrorDetail {
+        code: ErrorCode::NetworkError,
+        message: format!("Exceeded {} HTTP redirects", MAX_REDIRECTS),
+        retryable: false,
+        retry_after_ms: None,
+    })
+}
+
+async fn probe_source<F>(
+    client: &reqwest::Client,
+    config: &TransferConfig,
+    has_proxy: bool,
+    on_dialogue: &F,
+) -> Result<ProbeOutcome, ErrorDetail>
+where
+    F: Fn(HttpDialogueRecord) + Send + Sync,
+{
+    let (head_resp, eff_url, creds) = send_with_redirects(
+        client,
+        reqwest::Method::HEAD,
+        &config.url,
+        &config.extra_headers,
+        true,
+        None,
+        None,
+        None,
+        has_proxy,
+        on_dialogue,
+    )
+    .await?;
+
+    let head_status = head_resp.status().as_u16();
+    if head_status == 200 {
+        let headers = head_resp.headers();
+        let total_bytes = header_str(headers, "content-length")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| head_resp.content_length());
+        let etag = header_str(headers, "etag");
+        let last_modified = header_str(headers, "last-modified");
+        let content_encoding = header_str(headers, "content-encoding");
+        let accept_ranges = header_str(headers, "accept-ranges")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let validator =
+            SourceValidator::from_headers(etag, last_modified, total_bytes, content_encoding);
+
+        if accept_ranges == "bytes" {
+            return Ok(ProbeOutcome {
+                effective_url: eff_url,
+                forward_credentials: creds,
+                validator,
+                supports_range: true,
+            });
+        }
+        if accept_ranges == "none" || total_bytes.is_none() || total_bytes == Some(0) {
+            return Ok(ProbeOutcome {
+                effective_url: eff_url,
+                forward_credentials: creds,
+                validator,
+                supports_range: false,
+            });
+        }
+        // HEAD omitted Accept-Ranges: run a 1-byte Range GET probe to verify server support
+    } else if !matches!(head_status, 405 | 501 | 403) {
+        return Err(classify_terminal_http_status(head_status, head_resp.headers()));
+    }
+
+    let (probe_resp, probe_url, probe_creds) = send_with_redirects(
+        client,
+        reqwest::Method::GET,
+        &eff_url,
+        &config.extra_headers,
+        creds,
+        Some("bytes=0-0"),
+        None,
+        None,
+        has_proxy,
+        on_dialogue,
+    )
+    .await?;
+
+    let status = probe_resp.status().as_u16();
+    let headers = probe_resp.headers();
+    let etag = header_str(headers, "etag");
+    let last_modified = header_str(headers, "last-modified");
+    let content_encoding = header_str(headers, "content-encoding");
+
+    match status {
+        206 => {
+            let cr_hdr = header_str(headers, "content-range").ok_or_else(|| ErrorDetail {
+                code: ErrorCode::NetworkError,
+                message: "HTTP 206 probe missing Content-Range".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+            let cr = parse_content_range(cr_hdr)?;
+            let validator =
+                SourceValidator::from_headers(etag, last_modified, cr.total, content_encoding);
+            Ok(ProbeOutcome {
+                effective_url: probe_url,
+                forward_credentials: probe_creds,
+                validator,
+                supports_range: true,
+            })
+        }
+        200 => {
+            let total_bytes = header_str(headers, "content-length")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| probe_resp.content_length());
+            let validator =
+                SourceValidator::from_headers(etag, last_modified, total_bytes, content_encoding);
+            Ok(ProbeOutcome {
+                effective_url: probe_url,
+                forward_credentials: probe_creds,
+                validator,
+                supports_range: false,
+            })
+        }
+        _ => Err(classify_terminal_http_status(status, headers)),
+    }
+}
+
+fn save_runtime_checkpoint(rt: &PlannerRuntime) -> Result<(), ErrorDetail> {
+    let intervals: Vec<ByteInterval> = rt
+        .planner
+        .segments
+        .iter()
+        .filter(|s| s.committed_offset > s.start)
+        .map(|s| ByteInterval {
+            start: s.start,
+            end: s.committed_offset,
+        })
+        .collect();
+    let ckpt = TransferCheckpoint {
+        schema_version: mdm_ipc::CURRENT_SCHEMA_VERSION,
+        task_id: rt.task_id.clone(),
+        checkpoint_generation: rt.generation,
+        source_validator: rt.validator.clone(),
+        total_bytes: rt.validator.total_bytes,
+        part_path: rt.part_path.to_string_lossy().to_string(),
+        final_path: rt.final_path_hint.to_string_lossy().to_string(),
+        synced_intervals: intervals,
+        expected_sha256: rt.expected_sha256.clone(),
+    };
+    ckpt.save_durable(&rt.state_path)
+}
+
+async fn acquire_rate_budget(
+    limiter: &SharedRateLimiter,
+    requested: usize,
+    cancel_flag: &AtomicBool,
+) -> Result<usize, ErrorDetail> {
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(ErrorDetail {
+                code: ErrorCode::Cancelled,
+                message: "Download cancelled".to_string(),
+                retryable: true,
+                retry_after_ms: None,
+            });
+        }
+        let (granted, wait_ms) = limiter.acquire(requested);
+        if granted > 0 {
+            return Ok(granted);
+        }
+        tokio::time::sleep(Duration::from_millis(wait_ms.min(25))).await;
+    }
+}
+
+async fn write_chunk_rate_limited(
+    file: &mut File,
+    write_offset: &mut u64,
+    bytes: &[u8],
+    limiter: &SharedRateLimiter,
+    cancel_flag: &AtomicBool,
+) -> Result<(), ErrorDetail> {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let granted = acquire_rate_budget(limiter, bytes.len() - pos, cancel_flag).await?;
+        let slice = &bytes[pos..pos + granted];
+        file.seek(SeekFrom::Start(*write_offset)).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to seek part file: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        file.write_all(slice).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to write part file: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        *write_offset += granted as u64;
+        pos += granted;
+    }
+    Ok(())
+}
+
+async fn run_segment_worker<P, F>(
+    worker_id: String,
+    client: reqwest::Client,
+    effective_url: String,
+    forward_creds: bool,
+    config: TransferConfig,
+    limiter: SharedRateLimiter,
+    cancel_flag: Arc<AtomicBool>,
+    runtime: Arc<Mutex<PlannerRuntime>>,
+    on_progress: Arc<P>,
+    on_dialogue: Arc<F>,
+) -> Result<bool, ErrorDetail>
+where
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+    F: Fn(HttpDialogueRecord) + Send + Sync + 'static,
+{
+    let has_proxy = config.proxy_url.is_some();
+    let mut downgraded_single_stream = false;
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(ErrorDetail {
+                code: ErrorCode::Cancelled,
+                message: "Download paused or cancelled".to_string(),
+                retryable: true,
+                retry_after_ms: None,
+            });
+        }
+
+        let (lease, baseline_validator, part_path, has_nonzero) = {
+            let mut rt = runtime.lock().unwrap();
+            let Some(lease) = rt.planner.next_unassigned_segment(&worker_id) else {
+                break;
+            };
+            rt.active_workers += 1;
+            let has_nonzero = rt.planner.has_committed_nonzero_segments();
+            (
+                lease,
+                rt.validator.clone(),
+                rt.part_path.clone(),
+                has_nonzero,
+            )
+        };
+
+        let mut seg_gen = lease.generation;
+        let mut write_offset = lease.committed_offset;
+        let mut target_end = lease.end;
+        let req_start = write_offset;
+
+        if req_start >= target_end {
+            let mut rt = runtime.lock().unwrap();
+            rt.planner.release_worker(lease.segment_id, &worker_id);
+            rt.active_workers = rt.active_workers.saturating_sub(1);
+            continue;
+        }
+
+        let range_hdr = format!("bytes={}-{}", req_start, target_end - 1);
+        let if_range = baseline_validator.if_range_header().map(str::to_string);
+
+        let resp_res = send_with_redirects(
+            &client,
+            reqwest::Method::GET,
+            &effective_url,
+            &config.extra_headers,
+            forward_creds,
+            Some(&range_hdr),
+            if_range.as_deref(),
+            Some(lease.segment_id),
+            has_proxy,
+            on_dialogue.as_ref(),
+        )
+        .await;
+
+        let (mut resp, _url, _creds) = match resp_res {
+            Ok(v) => v,
+            Err(e) => {
+                let mut rt = runtime.lock().unwrap();
+                rt.planner.release_worker(lease.segment_id, &worker_id);
+                rt.active_workers = rt.active_workers.saturating_sub(1);
+                return Err(e);
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let total_from_cr = header_str(&headers, "content-range")
+            .and_then(|h| parse_content_range(h).ok())
+            .and_then(|cr| cr.total)
+            .or(baseline_validator.total_bytes);
+        let resp_validator = SourceValidator::from_headers(
+            header_str(&headers, "etag"),
+            header_str(&headers, "last-modified"),
+            total_from_cr,
+            header_str(&headers, "content-encoding"),
+        );
+
+        let pre_decision = evaluate_range_response(
+            status,
+            req_start,
+            target_end,
+            header_str(&headers, "content-range"),
+            // Pre-flight check validates status, Content-Range bounds, and validator before streaming;
+            // exact body length is checked after stream completes.
+            if status == 206 {
+                header_str(&headers, "content-range")
+                    .and_then(|h| parse_content_range(h).ok())
+                    .and_then(|cr| match (cr.start, cr.end) {
+                        (Some(s), Some(e)) => Some(e - s + 1),
+                        _ => None,
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            &baseline_validator,
+            &resp_validator,
+            has_nonzero,
+            false,
+        );
+
+        let decision = match pre_decision {
+            Ok(d) => d,
+            Err(err) => {
+                on_dialogue(HttpDialogueRecord {
+                    event: "range_reject".to_string(),
+                    method: Some("GET".to_string()),
+                    url: effective_url.clone(),
+                    segment_id: Some(lease.segment_id),
+                    status_code: Some(status),
+                    req_headers: BTreeMap::new(),
+                    resp_headers: headers_to_map(&headers),
+                    latency_ms: None,
+                    bytes_transferred: None,
+                    error_code: Some(format!("{:?}", err.code)),
+                    hint_for_ai: Some(err.message.clone()),
+                });
+                let mut rt = runtime.lock().unwrap();
+                rt.planner.release_worker(lease.segment_id, &worker_id);
+                rt.active_workers = rt.active_workers.saturating_sub(1);
+                return Err(err);
+            }
+        };
+
+        let expected_resp_len = match decision {
+            RangeResponseDecision::WritePartial {
+                start,
+                end_exclusive,
+                ..
+            } => Some(end_exclusive - start),
+            RangeResponseDecision::DowngradeToSingleStream => {
+                downgraded_single_stream = true;
+                baseline_validator.total_bytes
+            }
+            RangeResponseDecision::TransitionToVerify => {
+                let mut rt = runtime.lock().unwrap();
+                rt.planner.release_worker(lease.segment_id, &worker_id);
+                rt.active_workers = rt.active_workers.saturating_sub(1);
+                continue;
+            }
+        };
+
+        let mut part_file = OpenOptions::new()
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("Failed to open part file for segment write: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+
+        let mut received_this_resp = 0u64;
+        let mut split_aborted = false;
+
+        loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                drop(part_file);
+                let mut rt = runtime.lock().unwrap();
+                rt.planner.release_worker(lease.segment_id, &worker_id);
+                rt.active_workers = rt.active_workers.saturating_sub(1);
+                return Err(ErrorDetail {
+                    code: ErrorCode::Cancelled,
+                    message: "Download paused or cancelled".to_string(),
+                    retryable: true,
+                    retry_after_ms: None,
+                });
+            }
+
+            let maybe_chunk = resp
+                .chunk()
+                .await
+                .map_err(|e| map_reqwest_error(e, has_proxy))?;
+            let Some(chunk) = maybe_chunk else {
+                break;
+            };
+            received_this_resp += chunk.len() as u64;
+
+            if !downgraded_single_stream {
+                let rt = runtime.lock().unwrap();
+                if let Some((latest_gen, _, latest_end)) =
+                    rt.planner.segment_bounds(lease.segment_id)
+                {
+                    if latest_gen != seg_gen {
+                        seg_gen = latest_gen;
+                        target_end = latest_end;
+                    }
+                }
+            }
+
+            let slice_len = if downgraded_single_stream {
+                chunk.len()
+            } else {
+                let rem = target_end.saturating_sub(write_offset);
+                if rem == 0 {
+                    split_aborted = true;
+                    break;
+                }
+                (chunk.len() as u64).min(rem) as usize
+            };
+
+            write_chunk_rate_limited(
+                &mut part_file,
+                &mut write_offset,
+                &chunk[..slice_len],
+                &limiter,
+                &cancel_flag,
+            )
+            .await?;
+
+            if !downgraded_single_stream {
+                let mut emit_progress = None;
+                let mut need_checkpoint = false;
+                {
+                    let mut rt = runtime.lock().unwrap();
+                    match rt.planner.commit_progress(
+                        lease.segment_id,
+                        seg_gen,
+                        write_offset,
+                    ) {
+                        Ok(()) => {}
+                        Err(e) if e.code == ErrorCode::RevisionConflict => {
+                            if let Some((new_gen, _, new_end)) =
+                                rt.planner.segment_bounds(lease.segment_id)
+                            {
+                                seg_gen = new_gen;
+                                target_end = new_end;
+                                let clamped = write_offset.min(target_end);
+                                let _ = rt.planner.commit_progress(
+                                    lease.segment_id,
+                                    seg_gen,
+                                    clamped,
+                                );
+                            }
+                            split_aborted = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+
+                    let committed = rt.planner.total_committed_bytes();
+                    let now = Instant::now();
+                    if now.duration_since(rt.last_progress_emit) >= Duration::from_millis(100) {
+                        rt.last_progress_emit = now;
+                        let elapsed = rt.started_at.elapsed().as_secs_f64().max(0.05);
+                        let delta = committed.saturating_sub(rt.resumed_from_bytes);
+                        let speed_bps = ((delta as f64) / elapsed) as u64;
+                        emit_progress = Some(TransferProgress {
+                            bytes_received: committed,
+                            total_bytes: rt.validator.total_bytes,
+                            speed_bps,
+                            active_segments: rt.active_workers,
+                        });
+                    }
+                    if committed.saturating_sub(rt.last_checkpoint_bytes)
+                        >= config.checkpoint_interval_bytes
+                    {
+                        rt.generation += 1;
+                        rt.last_checkpoint_bytes = committed;
+                        need_checkpoint = true;
+                    }
+                }
+                if need_checkpoint {
+                    let rt = runtime.lock().unwrap();
+                    let _ = save_runtime_checkpoint(&rt);
+                }
+                if let Some(p) = emit_progress {
+                    on_progress(p);
+                }
+            }
+
+            if split_aborted || (!downgraded_single_stream && write_offset >= target_end) {
+                break;
+            }
+        }
+
+        part_file.flush().map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to flush segment file: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        drop(part_file);
+
+        if !split_aborted && !downgraded_single_stream {
+            if let Some(exp_len) = expected_resp_len {
+                if received_this_resp < exp_len {
+                    // Server returned a short 206 body: commit what we got and re-lease remaining tail
+                    let mut rt = runtime.lock().unwrap();
+                    rt.planner.release_worker(lease.segment_id, &worker_id);
+                    rt.active_workers = rt.active_workers.saturating_sub(1);
+                    continue;
+                }
+            }
+        }
+
+        {
+            let mut rt = runtime.lock().unwrap();
+            if downgraded_single_stream {
+                if let Some(seg) = rt.planner.segments.first_mut() {
+                    seg.committed_offset = write_offset;
+                    seg.end = write_offset;
+                }
+                rt.planner.total_bytes = write_offset;
+                rt.validator.total_bytes = Some(write_offset);
+            }
+            rt.planner.release_worker(lease.segment_id, &worker_id);
+            rt.active_workers = rt.active_workers.saturating_sub(1);
+        }
+
+        if downgraded_single_stream {
+            break;
+        }
+    }
+
+    Ok(downgraded_single_stream)
+}
+
+async fn run_single_stream<P, F>(
+    client: &reqwest::Client,
+    effective_url: &str,
+    forward_creds: bool,
+    config: &TransferConfig,
+    part_path: &Path,
+    limiter: &SharedRateLimiter,
+    cancel_flag: &AtomicBool,
+    on_progress: &P,
+    on_dialogue: &F,
+) -> Result<(u64, Option<u64>), ErrorDetail>
+where
+    P: Fn(TransferProgress) + Send + Sync,
+    F: Fn(HttpDialogueRecord) + Send + Sync,
+{
+    let has_proxy = config.proxy_url.is_some();
+    let (mut resp, _url, _creds) = send_with_redirects(
+        client,
+        reqwest::Method::GET,
+        effective_url,
+        &config.extra_headers,
+        forward_creds,
+        None,
+        None,
+        None,
+        has_proxy,
+        on_dialogue,
+    )
+    .await?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        return Err(classify_terminal_http_status(status, resp.headers()));
+    }
+    let total_bytes = header_str(resp.headers(), "content-length")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| resp.content_length());
+
+    let mut file = File::create(part_path).map_err(|e| ErrorDetail {
+        code: ErrorCode::DiskFull,
+        message: format!("Failed to create part file: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })?;
+    let mut written = 0u64;
+    let started_at = Instant::now();
+    let mut last_emit = Instant::now();
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| map_reqwest_error(e, has_proxy))?
+    {
+        write_chunk_rate_limited(&mut file, &mut written, &chunk, limiter, cancel_flag).await?;
+        let now = Instant::now();
+        if now.duration_since(last_emit) >= Duration::from_millis(100) {
+            last_emit = now;
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
+            on_progress(TransferProgress {
+                bytes_received: written,
+                total_bytes,
+                speed_bps: ((written as f64) / elapsed) as u64,
+                active_segments: 1,
+            });
+        }
+    }
+    file.sync_all().map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Failed to sync part file: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })?;
+
+    on_progress(TransferProgress {
+        bytes_received: written,
+        total_bytes,
+        speed_bps: ((written as f64) / started_at.elapsed().as_secs_f64().max(0.05)) as u64,
+        active_segments: 0,
+    });
+    Ok((written, total_bytes))
+}
+
+fn stream_sha256_file(path: &Path) -> Result<String, ErrorDetail> {
+    let mut f = File::open(path).map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Failed to open file for SHA-256 verification: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_BYTES];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to read file for SHA-256 verification: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn resolve_collision_safe_path(
+    output_dir: &Path,
+    clean_name: &str,
+    policy: CollisionPolicy,
+) -> PathBuf {
+    let candidate = output_dir.join(clean_name);
+    if !candidate.exists() || policy == CollisionPolicy::Overwrite {
+        return candidate;
+    }
+    let (stem, ext) = match clean_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (clean_name, None),
+    };
+    for idx in 1..10_000 {
+        let next_name = match ext {
+            Some(e) => format!("{} ({}).{}", stem, idx, e),
+            None => format!("{} ({})", stem, idx),
+        };
+        let p = output_dir.join(next_name);
+        if !p.exists() {
+            return p;
+        }
+    }
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    output_dir.join(format!("{}.{}", clean_name, suffix))
+}
+
+/// Executes a full native HTTP/HTTPS download with Range validation, multi-segment concurrency,
+/// durable checkpoint resume, rate limiting, collision protection, and site-dialogue logging.
+pub async fn execute_http_download<P, F>(
+    config: TransferConfig,
+    limiter: SharedRateLimiter,
+    cancel_flag: Arc<AtomicBool>,
+    on_progress: P,
+    on_dialogue: F,
+) -> Result<TransferResult, ErrorDetail>
+where
+    P: Fn(TransferProgress) + Send + Sync + 'static,
+    F: Fn(HttpDialogueRecord) + Send + Sync + 'static,
+{
+    let clean_name = sanitize_file_name(&config.file_name_hint)?;
+    fs::create_dir_all(&config.output_dir).map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Failed to create output dir: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })?;
+
+    let has_proxy = config.proxy_url.is_some();
+    let client = build_http_client(config.proxy_url.as_deref())?;
+    let on_progress = Arc::new(on_progress);
+    let on_dialogue = Arc::new(on_dialogue);
+
+    let probe = probe_source(&client, &config, has_proxy, on_dialogue.as_ref()).await?;
+
+    let task_tok = sanitize_task_token(&config.task_id);
+    let stem = clean_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&clean_name);
+    let part_path = config
+        .output_dir
+        .join(format!("{}.{}.part", stem, task_tok));
+    let state_path = config
+        .output_dir
+        .join(format!("{}.{}.rcstate", stem, task_tok));
+    let final_path_hint = config.output_dir.join(&clean_name);
+
+    let can_multi = probe.supports_range
+        && probe.validator.can_resume_reliably()
+        && probe.validator.total_bytes.unwrap_or(0) > 0;
+
+    if !can_multi {
+        let (written, total_bytes) = run_single_stream(
+            &client,
+            &probe.effective_url,
+            probe.forward_credentials,
+            &config,
+            &part_path,
+            &limiter,
+            &cancel_flag,
+            on_progress.as_ref(),
+            on_dialogue.as_ref(),
+        )
+        .await?;
+        let actual_sha = stream_sha256_file(&part_path)?;
+        if let Some(ref exp) = config.expected_sha256 {
+            if &actual_sha != exp {
+                return Err(ErrorDetail {
+                    code: ErrorCode::InternalError,
+                    message: format!("SHA-256 mismatch: expected {}, got {}", exp, actual_sha),
+                    retryable: false,
+                    retry_after_ms: None,
+                });
+            }
+        }
+        let final_path =
+            resolve_collision_safe_path(&config.output_dir, &clean_name, config.collision_policy);
+        fs::rename(&part_path, &final_path).map_err(|e| ErrorDetail {
+            code: ErrorCode::InternalError,
+            message: format!("Failed to commit final file: {}", e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+        return Ok(TransferResult {
+            final_path,
+            bytes_received: written,
+            total_bytes,
+            sha256: actual_sha,
+            resumed_from_bytes: 0,
+            used_multi_segment: false,
+        });
+    }
+
+    let total_bytes = probe.validator.total_bytes.unwrap();
+    let mut resumed_from_bytes = 0u64;
+    let mut generation = 1u64;
+
+    let planner = if state_path.exists() {
+        let ckpt = TransferCheckpoint::load_checked(&state_path)?;
+        if !ckpt.source_validator.matches(&probe.validator) {
+            on_dialogue(HttpDialogueRecord {
+                event: "range_reject".to_string(),
+                method: Some("HEAD".to_string()),
+                url: probe.effective_url.clone(),
+                segment_id: None,
+                status_code: None,
+                req_headers: BTreeMap::new(),
+                resp_headers: BTreeMap::new(),
+                latency_ms: None,
+                bytes_transferred: None,
+                error_code: Some("ResourceChanged".to_string()),
+                hint_for_ai: Some(
+                    "Checkpoint validator mismatched remote resource; refusing to splice"
+                        .to_string(),
+                ),
+            });
+            return Err(ErrorDetail {
+                code: ErrorCode::ResourceChanged,
+                message: "Remote ETag/Last-Modified/size changed since checkpoint; refusing to splice stale bytes".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        generation = ckpt.checkpoint_generation.saturating_add(1);
+        if part_path.exists() {
+            let valid_synced = ckpt.synced_intervals.clone();
+            let built = SegmentPlanner::from_synced_intervals(
+                total_bytes,
+                config.max_connections,
+                config.min_block_bytes,
+                &valid_synced,
+            );
+            resumed_from_bytes = built.total_committed_bytes();
+            built
+        } else {
+            SegmentPlanner::with_min_block(
+                total_bytes,
+                config.max_connections,
+                config.min_block_bytes,
+            )
+        }
+    } else {
+        SegmentPlanner::with_min_block(total_bytes, config.max_connections, config.min_block_bytes)
+    };
+
+    {
+        let part_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&part_path)
+            .map_err(|e| ErrorDetail {
+                code: ErrorCode::DiskFull,
+                message: format!("Failed to prepare part file: {}", e),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+        part_file.set_len(total_bytes).map_err(|e| ErrorDetail {
+            code: ErrorCode::DiskFull,
+            message: format!("Failed to allocate {} bytes for part file: {}", total_bytes, e),
+            retryable: false,
+            retry_after_ms: None,
+        })?;
+    }
+
+    let worker_count = (config.max_connections.clamp(1, 16) as usize).min(planner.segments.len().max(1));
+    let runtime = Arc::new(Mutex::new(PlannerRuntime {
+        planner,
+        validator: probe.validator.clone(),
+        part_path: part_path.clone(),
+        state_path: state_path.clone(),
+        final_path_hint,
+        expected_sha256: config.expected_sha256.clone(),
+        task_id: config.task_id.clone(),
+        generation,
+        last_checkpoint_bytes: resumed_from_bytes,
+        active_workers: 0,
+        resumed_from_bytes,
+        started_at: Instant::now(),
+        last_progress_emit: Instant::now(),
+    }));
+
+    let mut join_set = JoinSet::new();
+    for idx in 0..worker_count {
+        let wid = format!("w-{}", idx);
+        let c = client.clone();
+        let eff = probe.effective_url.clone();
+        let cfg = config.clone();
+        let lim = limiter.clone();
+        let cf = Arc::clone(&cancel_flag);
+        let rt = Arc::clone(&runtime);
+        let prog = Arc::clone(&on_progress);
+        let dlg = Arc::clone(&on_dialogue);
+        join_set.spawn(async move {
+            run_segment_worker(wid, c, eff, probe.forward_credentials, cfg, lim, cf, rt, prog, dlg)
+                .await
+        });
+    }
+
+    let mut first_error: Option<ErrorDetail> = None;
+    let mut used_multi = worker_count > 1;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(downgraded)) => {
+                if downgraded {
+                    used_multi = false;
+                }
+            }
+            Ok(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            Err(join_err) => {
+                if first_error.is_none() {
+                    first_error = Some(ErrorDetail {
+                        code: ErrorCode::InternalError,
+                        message: format!("Segment worker panicked: {}", join_err),
+                        retryable: false,
+                        retry_after_ms: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        let mut rt = runtime.lock().unwrap();
+        rt.generation += 1;
+        let _ = save_runtime_checkpoint(&rt);
+        return Err(err);
+    }
+
+    {
+        let rt = runtime.lock().unwrap();
+        rt.planner.verify_complete_coverage()?;
+        if let Ok(pf) = OpenOptions::new().read(true).write(true).open(&part_path) {
+            let _ = pf.sync_all();
+        }
+    }
+
+    let final_bytes = runtime.lock().unwrap().planner.total_bytes;
+    let actual_sha = stream_sha256_file(&part_path)?;
+    if let Some(ref exp) = config.expected_sha256 {
+        if &actual_sha != exp {
+            return Err(ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("SHA-256 mismatch: expected {}, got {}", exp, actual_sha),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+    }
+
+    let final_path =
+        resolve_collision_safe_path(&config.output_dir, &clean_name, config.collision_policy);
+    fs::rename(&part_path, &final_path).map_err(|e| ErrorDetail {
+        code: ErrorCode::InternalError,
+        message: format!("Failed to commit final file: {}", e),
+        retryable: false,
+        retry_after_ms: None,
+    })?;
+    let _ = fs::remove_file(&state_path);
+
+    on_progress(TransferProgress {
+        bytes_received: final_bytes,
+        total_bytes: Some(final_bytes),
+        speed_bps: 0,
+        active_segments: 0,
+    });
+
+    Ok(TransferResult {
+        final_path,
+        bytes_received: final_bytes,
+        total_bytes: Some(final_bytes),
+        sha256: actual_sha,
+        resumed_from_bytes,
+        used_multi_segment: used_multi,
+    })
+}

@@ -1,13 +1,16 @@
 //! IDM Classic Light UI View-Model and egui/eframe Window Bindings (UI-01 .. UI-12).
 
-use crate::runner::{StartRequest, WorkerEvent, WorkerHandle, spawn_worker_with_config};
+use crate::runner::{
+    DownloadEngineMode, StartRequest, WorkerEvent, WorkerHandle, select_download_engine,
+    spawn_worker_with_config,
+};
 use crate::site_log::{LogRedactor, SiteLogConfig, SiteLogStore};
 use crate::store::{JsonWalStore, PersistedState, StateRepository, reconcile_recovered_state};
 use crate::task_coordinator::TaskCoordinator;
 use mdm_ipc::{
     CURRENT_SCHEMA_VERSION, CallerOriginKind, CallerScope, CapabilityScope, CollisionPolicy,
-    ControlOp, DirectoryPolicy, MediaIntent, MediaKind, MediaPreset, OutputPolicy, ResponseStatus,
-    SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState, sanitize_file_name,
+    ControlOp, DirectoryPolicy, MediaIntent, MediaKind, MediaPreset, OutputPolicy, Replayability,
+    ResponseStatus, SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState, sanitize_file_name,
 };
 use mdm_tools::video::extract_youtube_identity;
 use std::path::PathBuf;
@@ -421,6 +424,8 @@ impl RustCatchDesktopApp {
             file_name_hint: task.output.file_name_hint.clone(),
             output_dir: task.output.directory_ref.clone(),
             media_intent: task.media_intent.clone(),
+            engine_mode: DownloadEngineMode::Auto,
+            max_connections: 8,
         });
         self.push_log(LogLevel::Info, task_id, "已提交下载任务到后台 worker");
         true
@@ -449,15 +454,37 @@ impl RustCatchDesktopApp {
                 task_id,
                 attempt_id,
                 bytes,
+                total_bytes,
+                speed_bps,
             } => {
-                let _ = self
+                let _ = self.coordinator.apply_worker_progress_meta(
+                    &task_id,
+                    &attempt_id,
+                    bytes,
+                    total_bytes,
+                    speed_bps,
+                );
+                let total_speed: u64 = self
                     .coordinator
-                    .apply_worker_event(&task_id, &attempt_id, bytes, false);
-                self.push_log(LogLevel::Progress, &task_id, format!("已接收 {} B", bytes));
+                    .tasks
+                    .values()
+                    .filter(|t| matches!(t.state, TaskState::Running | TaskState::Resolving))
+                    .map(|t| t.speed_bps)
+                    .sum();
+                self.status_message = format!(
+                    "下载中 | 全局速度: {:.1} KB/s",
+                    (total_speed as f64) / 1024.0
+                );
+                self.push_log(
+                    LogLevel::Progress,
+                    &task_id,
+                    format!("已接收 {} B ({:.1} KB/s)", bytes, (speed_bps as f64) / 1024.0),
+                );
             }
             WorkerEvent::Completed {
                 task_id,
                 attempt_id,
+                final_path,
             } => {
                 let bytes = self
                     .coordinator
@@ -465,10 +492,12 @@ impl RustCatchDesktopApp {
                     .get(&task_id)
                     .map(|task| task.bytes_received)
                     .unwrap_or(0);
-                match self
-                    .coordinator
-                    .apply_worker_event(&task_id, &attempt_id, bytes, true)
-                {
+                match self.coordinator.mark_task_completed_with_artifact(
+                    &task_id,
+                    &attempt_id,
+                    bytes,
+                    final_path.as_deref(),
+                ) {
                     Ok(_) => {
                         self.push_log(LogLevel::Info, &task_id, "下载完成");
                         self.persist_state();
@@ -626,10 +655,29 @@ impl RustCatchDesktopApp {
             return true;
         }
 
-        let source = SourceSpec::PageUrl {
-            url: self.pending_url.clone(),
-            page_url: Some(self.pending_url.clone()),
-            platform_media_id: self.pending_media_id.clone(),
+        let media_intent = self
+            .pending_media_id
+            .as_ref()
+            .map(|_| default_media_intent());
+        let routed_engine = select_download_engine(
+            &self.pending_url,
+            media_intent.as_ref(),
+            DownloadEngineMode::Auto,
+        );
+        let source = if routed_engine == "native_http" {
+            SourceSpec::DirectHttp {
+                url: self.pending_url.clone(),
+                page_url: None,
+                method: "GET".to_string(),
+                replayability: Replayability::KnownReplayable,
+                replayability_evidence_ref: Some("user_manual_add".to_string()),
+            }
+        } else {
+            SourceSpec::PageUrl {
+                url: self.pending_url.clone(),
+                page_url: Some(self.pending_url.clone()),
+                platform_media_id: self.pending_media_id.clone(),
+            }
         };
         let output = OutputPolicy {
             directory_policy: if directory_ref.is_some() {
@@ -642,10 +690,6 @@ impl RustCatchDesktopApp {
             queue_id: Some(self.pending_queue_id.clone()),
             collision: CollisionPolicy::Rename,
         };
-        let media_intent = self
-            .pending_media_id
-            .as_ref()
-            .map(|_| default_media_intent());
         let caller = Self::ui_caller();
         let request_id = format!("ui-add-{}", Uuid::new_v4());
         let idempotency_key = format!("ui-add-url:{}", request_id);
@@ -669,7 +713,7 @@ impl RustCatchDesktopApp {
         self.push_log(
             LogLevel::Info,
             &task_id,
-            format!("任务已创建: {}，来源=page_url", self.pending_file_name),
+            format!("任务已创建: {}，引擎={}", self.pending_file_name, routed_engine),
         );
         if !self.add_url_history.contains(&self.pending_url) {
             self.add_url_history.push(self.pending_url.clone());

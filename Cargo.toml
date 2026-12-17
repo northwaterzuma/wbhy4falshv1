@@ -31,7 +31,7 @@ url = { version = "2.5", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
 regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "socks", "json"] }
 egui = "0.29"
 eframe = "0.29"
 mdm-ipc = { path = "crates/ipc" }

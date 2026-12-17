@@ -1,6 +1,6 @@
 use mdm_app::{
-    JsonWalStore, ManagedChild, PersistedState, RustCatchDesktopApp, SiteDialogueDetails,
-    SiteLogConfig, SiteLogStore, StartRequest, StateRepository, WorkerEvent,
+    DownloadEngineMode, JsonWalStore, ManagedChild, PersistedState, RustCatchDesktopApp,
+    SiteDialogueDetails, SiteLogConfig, SiteLogStore, StartRequest, StateRepository, WorkerEvent,
     reconcile_recovered_state, spawn_worker_with_config,
 };
 use mdm_ipc::{ErrorCode, TaskPhase, TaskState};
@@ -245,6 +245,8 @@ fn test_concurrent_worker_pool_and_cancel_do_not_deadlock() {
             file_name_hint: format!("video_{}.mp4", i),
             output_dir: None,
             media_intent: None,
+            engine_mode: DownloadEngineMode::Auto,
+            max_connections: 8,
         });
     }
     let _ = handle.cancel("task-3");

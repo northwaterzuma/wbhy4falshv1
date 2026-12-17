@@ -37,6 +37,8 @@ pub fn build_ytdlp_command(
         "--ignore-config".to_string(),
         "--no-Playlist".to_ascii_lowercase(),
         "--newline".to_string(),
+        "--progress-template".to_string(),
+        "download:RCPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s".to_string(),
         "--no-exec".to_string(),
         "--keep-video".to_string(), // Preserve merge inputs until Rust verifies final output
         "--concurrent-fragments".to_string(),
