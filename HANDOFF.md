@@ -273,3 +273,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 Phase 2 交接文档：[docs/handoff/HANDOFF_PHASE_2.md](docs/handoff/HANDOFF_PHASE_2.md)。
 - 下一动作：交回规划评审后启动 Phase 3（单核本机 IPC + 全操作 CLI + 独立 `agent.md`）。
 
+## v0.2 Phase 3：单核本机 IPC、全操作 CLI、独立 `agent.md` 与 Windows 实测闭环（2026-12-17）
+
+- 提交：`52cd3e1a8c948df82416176114f98c442cffe7c3`（Phase 3 主实现）与 `c3d5b4d40a5006a468c230e4aca51556a23ef1fe`（Windows `CreateProcessW` 句柄继承修复，分支 `rustcatch/v0.2-chief-upgrade`）。
+- 本轮改动：新增 `control_ipc.rs`（256 位令牌本地环回 IPC）与 `ipc_dispatch.rs`（`--headless` 守护进程 + GUI 请求排空）；基于 `clap 4.5` 完成 1:1 全操作 CLI（`task`/`media`/`batch`/`queue`/`config`/`limit`/`network`/`ui`/`logs`/`doctor`/`daemon` + 标准退出码 `0/2/3/4/5/10`）；创建独立 [agent.md](agent.md) 并接入 CI 打包与单测防漂移校验；定位并修复 CLI 自动拉起守护进程时在 Windows 管道捕获下阻塞的句柄继承缺陷。
+- CI 实测（Run `49951046307`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **87 passed / 0 failed**（31 个测试二进制，0 warnings）。
+- 本地实测 CI Windows 产物：`rustcatch.exe` 10.631 MB、`rustcatch-cli.exe` 1.219 MB、`agent.md` 已随包产出；`run_phase3_exe_e2e.py` 8 项实测全过（`doctor` 自动拉起 431.74 ms，`task add --wait` 189.38 ms 且 SHA-256 一致，`logs tail` 零泄密 `TOPSECRET_P3`，`daemon stop` 清理 endpoint，停服 `--no-autostart` 返回退出码 3）。
+- 完整 Phase 3 交接文档：[docs/handoff/HANDOFF_PHASE_3.md](docs/handoff/HANDOFF_PHASE_3.md)。
+- 下一动作：按既定计划启动 Phase 4（`egui` 自绘排版、高性能虚拟滚动表格、IDM 浅色 Design Tokens、可编辑选项页与事件驱动重绘）。
+
