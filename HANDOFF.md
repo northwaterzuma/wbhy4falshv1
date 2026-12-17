@@ -264,3 +264,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 Phase 1 交接文档：[docs/handoff/HANDOFF_PHASE_1.md](docs/handoff/HANDOFF_PHASE_1.md)。
 - 下一动作：交回规划评审后启动 Phase 2（原生 HTTP 多段 Range 下载引擎接线与双引擎路由）。
 
+## v0.2 Phase 2：原生 HTTP 多段引擎接线与双引擎路由（2026-12-17）
+
+- 提交：`8081022fa6c8d13402486958b3cc335a27f150bd`（分支 `rustcatch/v0.2-chief-upgrade`）。
+- 本轮改动：为 `mdm-engine` 引入 `reqwest 0.12` (`native-tls`)；新增 `crates/engine/src/transfer.rs` 实现原生多段 HTTP Range 下载、手动重定向跨域剥离凭据、206/200/416 校验、动态尾切分、断点续传、全局限速、`Rename` 防覆盖与 HTTP 对话日志回调；为 `yt-dlp` 增加 `--progress-template` 结构化进度解析；在 `runner.rs` 实现 `native_http`/`ytdlp` 自动路由与双引擎接入。
+- CI 实测（Run `49946383856`）：4/4 jobs `success`，Windows/Ubuntu/macOS 三平台均 **83 passed / 0 failed**（较 Phase 1 新增 9 项端到端与路由测试全过），0 warnings。
+- 本地实测 CI Windows 产物：`rustcatch.exe` 10.029 MB（1500ms 存活，WorkingSet 112.46 MB），自动创建 `logs/retention.json` 与 `logs/daemon/daemon-2026-12-17.jsonl`。
+- 完整 Phase 2 交接文档：[docs/handoff/HANDOFF_PHASE_2.md](docs/handoff/HANDOFF_PHASE_2.md)。
+- 下一动作：交回规划评审后启动 Phase 3（单核本机 IPC + 全操作 CLI + 独立 `agent.md`）。
+
