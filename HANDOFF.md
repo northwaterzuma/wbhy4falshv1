@@ -361,3 +361,12 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 完整 P5-T01 交接文档：[docs/handoff/HANDOFF_P5_T01.md](docs/handoff/HANDOFF_P5_T01.md)。
 - 下一动作：推进 **P5-T04**（macOS / Linux 桌面能力适配层、NMH/自启注册及全量项目完工评审）。
 
+## P5-T04：macOS / Linux 桌面能力适配层与全项目完工评审（2026-12-17）
+
+- 提交：`34bc446`（macOS LaunchAgent / Linux XDG 自启 + Chrome/Edge/Chromium/Firefox 跨平台 NMH 注册 + `doctor.platform` + `PLATFORM_MATRIX.md` + `PROJECT_COMPLETION_REVIEW.md` + 5 项新测试），分支 `rustcatch/p5-full-parity`。
+- 本轮改动：在 `autostart.rs` 补全 macOS `LaunchAgent` plist、Linux XDG `.desktop` 与全平台四浏览器 NMH 路径解析及 `detect_platform_capabilities()`（非 Windows 如实声明 `tray_supported=false`）；在 `cli/src/lib.rs`/`ipc_dispatch.rs`/`ui.rs` 接通跨平台 `register-host`（含 Firefox `allowed_extensions`）与 `doctor.platform`；新建 [docs/PLATFORM_MATRIX.md](docs/PLATFORM_MATRIX.md)、[docs/PROJECT_COMPLETION_REVIEW.md](docs/PROJECT_COMPLETION_REVIEW.md) 与 `p5_t04_cross_platform.rs`。
+- CI 实测（Run `50040630306`）：`Contract Suite`、`Rust Build & Test (ubuntu-latest)` 与 `Rust Build & Test (windows-latest)` 均 `success`——Win/Ubuntu 均为 **120 passed / 0 failed**（39 个测试二进制，0 warnings）；`macos-latest` (`154261644763`) 归档时仍在队列排队（`[未验证]`）。
+- Windows `.exe` 真机实测：`run_p5_t04_exe_e2e.py` 3/3 全过——`register-host --browser firefox --manifest-out` 正常、`doctor.platform` 诊断准确、`rustcatch.exe --start-minimized` 空闲内存 **`112.15 MB`**、`CLEAN_EXIT_CODE=0`。
+- 完整 P5-T04 交接文档：[docs/handoff/HANDOFF_P5_T04.md](docs/handoff/HANDOFF_P5_T04.md)。
+- 下一动作：由规划模型复核 `P5-T01..T04` 全量交付状态并向用户汇报，确认是否将 `rustcatch/p5-full-parity` 合并至 `main` 发布。
+

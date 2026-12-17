@@ -13,7 +13,7 @@
 | **P5-T03（full_parity）** | 远程 ZIP/ZIP64 Range 预览、单文件 Deflate/Stored 提取、完成后通知/开目录/`>=30s` 可取消关机倒计时 | `[已验证]` | `0a4464d` / `971cb0c`、CI Run `49995496605`（三平台 4/4 `success`, 105 passed）、`run_p5_t03_exe_e2e.py` 6/6 全过 |
 | **P5-T02（full_parity）** | 静态 HTML 四步抓取向导 + 有界 BFS 离线改写（阻断 SSRF）+ 非破坏周期同步（`.prev.bak`/`.conflict.bak`/404 保全） | `[已验证]` | `2ec0c6f`、CI Run `50032790050`（三平台 4/4 `success`, 107 passed）、`run_p5_t02_exe_e2e.py` 5/5 全过 |
 | **P5-T01（full_parity）** | 原生 FTP/FTPS 引擎（`EPSV`/`PASV`、显式 `AUTH TLS + PROT P` 拒降明文、`REST` 续传与 `MDTM` 变更重置 `.part`）、`sftp://` 显式拒绝、HTTP Basic & RFC 7616 `SHA-256` Digest | `[已验证]`（Win+Linux） | `a54881d` / `c13dda8`、CI Run `50037752847` Win/Ubuntu 115/115、Win `.exe` E2E 4/4（macOS 队列延迟未完） |
-| **P5-T04（cross_platform）** | macOS LaunchAgent / Linux XDG `.desktop` 自启、Chromium/Edge/Firefox 跨平台 NMH 路径与 `allowed_extensions` 清单、`doctor.platform`、`PLATFORM_MATRIX.md` | 实现完成待 CI 验证 | `crates/app/src/autostart.rs`、`crates/cli/src/lib.rs`、`crates/app/tests/p5_t04_cross_platform.rs` |
+| **P5-T04（cross_platform）** | macOS LaunchAgent / Linux XDG `.desktop` 自启、Chromium/Edge/Firefox 跨平台 NMH 路径与 `allowed_extensions` 清单、`doctor.platform`、`PLATFORM_MATRIX.md` | `[已验证]`（Win+Linux） | `34bc446`、CI Run `50040630306` Win/Ubuntu 120/120、`run_p5_t04_exe_e2e.py` 3/3（Win 内存 `112.15 MB`；macOS `154261644763` 队列排队待查） |
 
 ---
 
