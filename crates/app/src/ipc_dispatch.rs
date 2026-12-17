@@ -1,0 +1,1144 @@
+//! Unified IPC command dispatcher and headless daemon event loop.
+//! Binds every CLI/external operation to the single authoritative `RustCatchDesktopApp` state.
+
+use crate::batch::{export_redacted_tasks, parse_batch_urls};
+use crate::control_ipc::{ControlIpcServer, IpcRequest, IpcResponse, PendingIpcCall};
+use crate::model::TaskRecord;
+use crate::runner::{DownloadEngineMode, StartRequest, select_download_engine};
+use crate::site_log::{SiteDialogueEvent, SiteIndexEntry};
+use crate::ui::{
+    AppAction, RustCatchDesktopApp, UiDialog, default_download_directory, default_media_intent,
+    now_epoch_ms, safe_file_stem, task_matches_category,
+};
+use mdm_ipc::{
+    CallerOriginKind, CallerScope, CapabilityScope, CollisionPolicy, ControlOp, DirectoryPolicy,
+    ErrorCode, ErrorDetail, OutputPolicy, Replayability, SourceSpec, TaskState,
+    sanitize_file_name,
+};
+use mdm_tools::ComponentLockManifest;
+use mdm_tools::video::extract_youtube_identity;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+fn cli_caller() -> CallerScope {
+    CallerScope {
+        os_user: "local-cli-user".to_string(),
+        origin_kind: CallerOriginKind::LocalCli,
+        instance_id: "rustcatch-cli".to_string(),
+        profile_id: "default".to_string(),
+        capabilities: vec![
+            CapabilityScope::Read,
+            CapabilityScope::Add,
+            CapabilityScope::Control,
+            CapabilityScope::DeleteFiles,
+            CapabilityScope::InspectNetwork,
+            CapabilityScope::ManageQueue,
+            CapabilityScope::ManageLimits,
+        ],
+    }
+}
+
+fn exit_code_for_error(code: ErrorCode) -> i32 {
+    match code {
+        ErrorCode::InvalidRequest | ErrorCode::UnsupportedVersion | ErrorCode::TooLarge => 2,
+        ErrorCode::PermissionDenied
+        | ErrorCode::ContextExpired
+        | ErrorCode::AuthRequired
+        | ErrorCode::AuthRejected => 4,
+        ErrorCode::InvalidState
+        | ErrorCode::IdempotencyConflict
+        | ErrorCode::RevisionConflict
+        | ErrorCode::LeaseExpired
+        | ErrorCode::AlreadyCommitted => 5,
+        _ => 10,
+    }
+}
+
+fn err_response(err: ErrorDetail) -> IpcResponse {
+    IpcResponse {
+        ok: false,
+        exit_code: exit_code_for_error(err.code),
+        data: None,
+        error: Some(err),
+    }
+}
+
+fn infer_filename_for_url(parsed: &url::Url, media_id: Option<&str>) -> String {
+    if let Some(id) = media_id {
+        return format!("youtube_{}.mp4", safe_file_stem(id));
+    }
+    let last_segment = parsed
+        .path_segments()
+        .and_then(|segments| segments.last().map(str::to_string))
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or_else(|| "download.bin".to_string());
+    let stem = safe_file_stem(&last_segment);
+    if stem.contains('.') {
+        stem
+    } else {
+        format!("{}.bin", stem)
+    }
+}
+
+fn parse_engine_mode(raw: Option<&str>) -> Result<DownloadEngineMode, IpcResponse> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("auto") => Ok(DownloadEngineMode::Auto),
+        Some("native") | Some("native_http") => Ok(DownloadEngineMode::NativeHttp),
+        Some("ytdlp") | Some("yt-dlp") => Ok(DownloadEngineMode::YtDlp),
+        Some(other) => Err(IpcResponse::err(
+            2,
+            ErrorCode::InvalidRequest,
+            format!("Unsupported engine '{}'; expected auto|native|ytdlp", other),
+        )),
+    }
+}
+
+impl RustCatchDesktopApp {
+    pub fn attach_ipc_server(
+        &mut self,
+        data_dir: &Path,
+        log_dir: &Path,
+        on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> std::io::Result<()> {
+        let (server, rx) = ControlIpcServer::start(data_dir, log_dir, on_wake)?;
+        self.ipc_server = Some(server);
+        self.ipc_rx = Some(rx);
+        Ok(())
+    }
+
+    pub fn drain_ipc_requests(&mut self) -> bool {
+        let calls: Vec<PendingIpcCall> = self
+            .ipc_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for call in calls {
+            let (resp, should_shutdown) = self.handle_ipc_request(&call.request);
+            let _ = call.reply_tx.send(resp);
+            if should_shutdown {
+                self.pending_shutdown = true;
+            }
+        }
+        self.pending_shutdown
+    }
+
+    pub fn handle_ipc_request(&mut self, req: &IpcRequest) -> (IpcResponse, bool) {
+        self.drain_worker_events();
+        let args = &req.args;
+        match req.command.as_str() {
+            "task.add" => (self.ipc_task_add(args), false),
+            "task.list" => (self.ipc_task_list(args), false),
+            "task.show" => (self.ipc_task_show(args), false),
+            "task.pause" => (self.ipc_task_control_op(args, ControlOp::Pause, "pause"), false),
+            "task.resume" => (self.ipc_task_control_op(args, ControlOp::Resume, "resume"), false),
+            "task.retry" => (self.ipc_task_control_op(args, ControlOp::Retry, "retry"), false),
+            "task.cancel" => (self.ipc_task_control_op(args, ControlOp::Cancel, "cancel"), false),
+            "task.edit" => (self.ipc_task_edit(args), false),
+            "task.remove" => (self.ipc_task_remove(args), false),
+            "task.delete_files" => (self.ipc_task_delete_files(args), false),
+            "media.inspect" => (self.ipc_media_inspect(args), false),
+            "batch.add" => (self.ipc_batch_add(args), false),
+            "batch.export" => {
+                let tasks: Vec<TaskRecord> = self.coordinator.tasks.values().cloned().collect();
+                let bundle = export_redacted_tasks(&tasks);
+                (
+                    IpcResponse::ok(serde_json::to_value(bundle).unwrap_or_default()),
+                    false,
+                )
+            }
+            "batch.import" => (self.ipc_batch_import(args), false),
+            "queue.list" => (
+                IpcResponse::ok(serde_json::json!({
+                    "queue_running": self.queue_running,
+                    "queues": ["main", "sync"],
+                    "task_count": self.coordinator.tasks.len(),
+                })),
+                false,
+            ),
+            "queue.start" => {
+                self.set_queue_running(true);
+                (
+                    IpcResponse::ok(serde_json::json!({ "queue_running": true })),
+                    false,
+                )
+            }
+            "queue.stop" => {
+                self.set_queue_running(false);
+                (
+                    IpcResponse::ok(serde_json::json!({ "queue_running": false })),
+                    false,
+                )
+            }
+            "config.get" => (self.ipc_config_get(args), false),
+            "config.set" => (self.ipc_config_set(args), false),
+            "limit.get" => (
+                IpcResponse::ok(serde_json::json!({
+                    "global_rate_limit_bps": self.worker.global_rate_limit(),
+                    "default_max_connections": self.default_max_connections,
+                })),
+                false,
+            ),
+            "limit.set" => {
+                let Some(bps) = args.get("global_bps").and_then(|v| v.as_u64()) else {
+                    return (
+                        IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing integer global_bps"),
+                        false,
+                    );
+                };
+                self.worker.set_global_rate_limit(bps);
+                self.persist_state();
+                (
+                    IpcResponse::ok(serde_json::json!({
+                        "global_rate_limit_bps": self.worker.global_rate_limit()
+                    })),
+                    false,
+                )
+            }
+            "network.get" => (
+                IpcResponse::ok(serde_json::json!({
+                    "network_mode": self.network_mode,
+                    "proxy_url": self.proxy_url,
+                })),
+                false,
+            ),
+            "network.set" => (self.ipc_network_set(args), false),
+            "ui.status" => (
+                IpcResponse::ok(serde_json::json!({
+                    "selected_category": self.selected_category,
+                    "open_dialog": self.open_dialog.map(|d| format!("{:?}", d)),
+                    "queue_running": self.queue_running,
+                    "status_message": self.status_message,
+                    "task_count": self.coordinator.tasks.len(),
+                })),
+                false,
+            ),
+            "ui.select_category" => {
+                let Some(cat) = args.get("category").and_then(|v| v.as_str()) else {
+                    return (
+                        IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing category"),
+                        false,
+                    );
+                };
+                self.apply_action(AppAction::SelectCategory(cat.to_string()));
+                (
+                    IpcResponse::ok(serde_json::json!({ "selected_category": self.selected_category })),
+                    false,
+                )
+            }
+            "ui.open_dialog" => (self.ipc_ui_open_dialog(args), false),
+            "ui.close_dialog" => {
+                self.apply_action(AppAction::CloseDialog);
+                (IpcResponse::ok(serde_json::json!({ "open_dialog": null })), false)
+            }
+            "logs.list" => (self.ipc_logs_list(args), false),
+            "logs.tail" => (self.ipc_logs_tail(args), false),
+            "logs.path" => (self.ipc_logs_path(args), false),
+            "logs.cleanup" => match self.log_store.run_retention_cleanup() {
+                Ok(report) => (
+                    IpcResponse::ok(serde_json::to_value(report).unwrap_or_default()),
+                    false,
+                ),
+                Err(err) => (
+                    IpcResponse::err(10, ErrorCode::InternalError, err.to_string()),
+                    false,
+                ),
+            },
+            "doctor" => (self.ipc_doctor(args), false),
+            "daemon.status" => (
+                IpcResponse::ok(serde_json::json!({
+                    "pid": std::process::id(),
+                    "task_count": self.coordinator.tasks.len(),
+                    "queue_running": self.queue_running,
+                })),
+                false,
+            ),
+            "daemon.stop" => {
+                for id in self.coordinator.tasks.keys().cloned().collect::<Vec<_>>() {
+                    self.worker.cancel(&id);
+                }
+                self.persist_state();
+                (
+                    IpcResponse::ok(serde_json::json!({ "stopping": true })),
+                    true,
+                )
+            }
+            other => (
+                IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!("Unknown IPC command '{}'", other),
+                ),
+                false,
+            ),
+        }
+    }
+
+    fn ipc_task_add(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let parsed = match url::Url::parse(raw_url) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+            _ => {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    "Invalid URL (only http/https supported)",
+                );
+            }
+        };
+        let engine_mode = match parse_engine_mode(args.get("engine").and_then(|v| v.as_str())) {
+            Ok(m) => m,
+            Err(r) => return r,
+        };
+
+        let yt_identity = extract_youtube_identity(raw_url);
+        let media_id = yt_identity.as_ref().map(|(_, id)| id.clone());
+        let file_name = args
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_filename_for_url(&parsed, media_id.as_deref()));
+
+        if let Err(err) = sanitize_file_name(&file_name) {
+            return err_response(err);
+        }
+
+        let directory_ref = args
+            .get("out_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.default_download_dir.clone())
+            .or_else(|| Some(default_download_directory()));
+
+        let queue_id = args
+            .get("queue")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main")
+            .to_string();
+
+        let media_intent = media_id.as_ref().map(|_| default_media_intent());
+        let routed_engine = select_download_engine(raw_url, media_intent.as_ref(), engine_mode);
+
+        let source = if routed_engine == "native_http" {
+            SourceSpec::DirectHttp {
+                url: raw_url.to_string(),
+                page_url: None,
+                method: "GET".to_string(),
+                replayability: Replayability::KnownReplayable,
+                replayability_evidence_ref: Some("cli_manual_add".to_string()),
+            }
+        } else {
+            SourceSpec::PageUrl {
+                url: raw_url.to_string(),
+                page_url: Some(raw_url.to_string()),
+                platform_media_id: media_id,
+            }
+        };
+
+        let output = OutputPolicy {
+            directory_policy: DirectoryPolicy::UserSelected,
+            file_name_hint: file_name.clone(),
+            directory_ref,
+            queue_id: Some(queue_id),
+            collision: CollisionPolicy::Rename,
+        };
+
+        let caller = cli_caller();
+        let request_id = format!("cli-add-{}", Uuid::new_v4());
+        let idempotency_key = args
+            .get("idempotency_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("cli-add:{}", request_id));
+
+        let resp = self.coordinator.add_task(
+            &caller,
+            &request_id,
+            &idempotency_key,
+            &source,
+            output,
+            None,
+            self.network_mode.clone(),
+            media_intent,
+        );
+        if let Some(err) = resp.error {
+            return err_response(err);
+        }
+        let task_id = resp.task_id.unwrap_or_default();
+        if let Some(cat) = args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
+                rec.category = cat.to_string();
+            }
+        }
+
+        let start_now = args
+            .get("start_now")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let max_conns = args
+            .get("connections")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as u8).clamp(1, 16))
+            .unwrap_or_else(|| self.default_max_connections.clamp(1, 16));
+
+        if start_now {
+            let rev = self
+                .coordinator
+                .tasks
+                .get(&task_id)
+                .map(|t| t.revision)
+                .unwrap_or(1);
+            let ctrl_req = format!("cli-start-{}", Uuid::new_v4());
+            let ctrl = self.coordinator.control_task(
+                &caller,
+                &ctrl_req,
+                &task_id,
+                rev,
+                ControlOp::Resume,
+                now_epoch_ms(),
+            );
+            if let Some(err) = ctrl.error {
+                return err_response(err);
+            }
+            if let Some(task) = self.coordinator.tasks.get(&task_id) {
+                if let Some(attempt_id) = task.attempt_id.clone() {
+                    self.worker.start(StartRequest {
+                        task_id: task.task_id.clone(),
+                        attempt_id,
+                        page_url: task.worker_source_url.clone(),
+                        file_name_hint: task.output.file_name_hint.clone(),
+                        output_dir: task.output.directory_ref.clone(),
+                        media_intent: task.media_intent.clone(),
+                        engine_mode,
+                        max_connections: max_conns,
+                    });
+                }
+            }
+            self.queue_running = true;
+        }
+        self.persist_state();
+
+        let snap = self
+            .coordinator
+            .tasks
+            .get(&task_id)
+            .map(|t| t.to_snapshot());
+        IpcResponse::ok(serde_json::json!({
+            "task_id": task_id,
+            "engine": routed_engine,
+            "snapshot": snap,
+        }))
+    }
+
+    fn ipc_task_list(&self, args: &serde_json::Value) -> IpcResponse {
+        let category = args.get("category").and_then(|v| v.as_str());
+        let state_filter = args
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase());
+        let queue_filter = args.get("queue").and_then(|v| v.as_str());
+        let search = args
+            .get("search")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase());
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(200)
+            .clamp(1, 2000) as usize;
+
+        let mut items = Vec::new();
+        for task in self.coordinator.tasks.values() {
+            if let Some(cat) = category {
+                if !task_matches_category(task, cat) {
+                    continue;
+                }
+            }
+            if let Some(ref st) = state_filter {
+                let actual = format!("{:?}", task.state).to_ascii_lowercase();
+                if &actual != st {
+                    continue;
+                }
+            }
+            if let Some(q) = queue_filter {
+                if task.queue_id != q {
+                    continue;
+                }
+            }
+            if let Some(ref q) = search {
+                let hay = format!(
+                    "{} {} {}",
+                    task.task_id, task.output.file_name_hint, task.source_display
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+            items.push(serde_json::json!({
+                "snapshot": task.to_snapshot(),
+                "category": task.category,
+                "queue_id": task.queue_id,
+                "speed_bps": task.speed_bps,
+                "output_dir": task.output.directory_ref,
+                "created_at_utc": task.created_at_utc,
+            }));
+            if items.len() >= limit {
+                break;
+            }
+        }
+        IpcResponse::ok(serde_json::json!({
+            "items": items,
+            "total": self.coordinator.tasks.len(),
+        }))
+    }
+
+    fn ipc_task_show(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'task_id'");
+        };
+        let Some(task) = self.coordinator.tasks.get(task_id) else {
+            return IpcResponse::err(10, ErrorCode::NotFound, format!("Task not found: {}", task_id));
+        };
+        IpcResponse::ok(serde_json::json!({
+            "snapshot": task.to_snapshot(),
+            "category": task.category,
+            "queue_id": task.queue_id,
+            "output_dir": task.output.directory_ref,
+            "speed_bps": task.speed_bps,
+            "owned_artifact_paths": task.owned_artifact_paths,
+            "created_at_utc": task.created_at_utc,
+            "error_code": task.error_code,
+            "reason": task.reason,
+        }))
+    }
+
+    fn ipc_task_control_op(
+        &mut self,
+        args: &serde_json::Value,
+        op: ControlOp,
+        label: &str,
+    ) -> IpcResponse {
+        let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ids: Vec<String> = if all {
+            self.coordinator
+                .tasks
+                .values()
+                .filter(|t| match op {
+                    ControlOp::Pause => matches!(
+                        t.state,
+                        TaskState::Running | TaskState::Resolving | TaskState::Finishing
+                    ),
+                    ControlOp::Resume => {
+                        matches!(t.state, TaskState::Paused | TaskState::Queued | TaskState::Failed)
+                    }
+                    _ => !t.state.is_terminal(),
+                })
+                .map(|t| t.task_id.clone())
+                .collect()
+        } else if let Some(tid) = args.get("task_id").and_then(|v| v.as_str()) {
+            if !self.coordinator.tasks.contains_key(tid) {
+                return IpcResponse::err(10, ErrorCode::NotFound, format!("Task not found: {}", tid));
+            }
+            vec![tid.to_string()]
+        } else {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                format!("'{}' requires <task_id> or --all", label),
+            );
+        };
+
+        let caller = cli_caller();
+        let now = now_epoch_ms();
+        let mut updated = Vec::new();
+        for id in ids {
+            let Some(rev) = self.coordinator.tasks.get(&id).map(|t| t.revision) else {
+                continue;
+            };
+            let req_id = format!("cli-{}-{}", label, Uuid::new_v4());
+            let resp = self
+                .coordinator
+                .control_task(&caller, &req_id, &id, rev, op, now);
+            if let Some(err) = resp.error {
+                if !all {
+                    return err_response(err);
+                }
+                continue;
+            }
+            if matches!(op, ControlOp::Pause | ControlOp::Cancel) {
+                self.worker.cancel(&id);
+            } else if matches!(op, ControlOp::Resume | ControlOp::Retry) {
+                self.start_task_worker(&id);
+            }
+            if let Some(task) = self.coordinator.tasks.get(&id) {
+                updated.push(task.to_snapshot());
+            }
+        }
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({
+            "operation": label,
+            "updated": updated,
+        }))
+    }
+
+    fn ipc_task_edit(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'task_id'");
+        };
+        if let Some(fname) = args.get("filename").and_then(|v| v.as_str()) {
+            if let Err(err) = sanitize_file_name(fname) {
+                return err_response(err);
+            }
+        }
+        let Some(task) = self.coordinator.tasks.get_mut(task_id) else {
+            return IpcResponse::err(10, ErrorCode::NotFound, format!("Task not found: {}", task_id));
+        };
+        if let Some(fname) = args.get("filename").and_then(|v| v.as_str()) {
+            task.output.file_name_hint = fname.trim().to_string();
+        }
+        if let Some(dir) = args.get("out_dir").and_then(|v| v.as_str()) {
+            task.output.directory_ref = Some(dir.trim().to_string());
+        }
+        if let Some(q) = args.get("queue").and_then(|v| v.as_str()) {
+            task.queue_id = q.trim().to_string();
+            task.output.queue_id = Some(q.trim().to_string());
+        }
+        task.revision += 1;
+        let snap = task.to_snapshot();
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({ "snapshot": snap }))
+    }
+
+    fn ipc_task_remove(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'task_id'");
+        };
+        let Some(rev) = self.coordinator.tasks.get(task_id).map(|t| t.revision) else {
+            return IpcResponse::err(10, ErrorCode::NotFound, format!("Task not found: {}", task_id));
+        };
+        self.worker.cancel(task_id);
+        let caller = cli_caller();
+        let req_id = format!("cli-rm-{}", Uuid::new_v4());
+        let resp = self.coordinator.control_task(
+            &caller,
+            &req_id,
+            task_id,
+            rev,
+            ControlOp::RemoveRecord,
+            now_epoch_ms(),
+        );
+        if let Some(err) = resp.error {
+            return err_response(err);
+        }
+        self.selected_task_ids.retain(|id| id != task_id);
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({
+            "removed_task_id": task_id,
+            "files_deleted": false,
+        }))
+    }
+
+    fn ipc_task_delete_files(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let confirmed = args
+            .get("confirm_delete_files")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !confirmed {
+            return IpcResponse::err(
+                4,
+                ErrorCode::PermissionDenied,
+                "Refusing physical file deletion: pass --confirm-delete-files explicitly",
+            );
+        }
+        let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'task_id'");
+        };
+        let Some(task) = self.coordinator.tasks.get(task_id) else {
+            return IpcResponse::err(10, ErrorCode::NotFound, format!("Task not found: {}", task_id));
+        };
+        let rev = task.revision;
+        let deleted_paths = task.owned_artifact_paths.clone();
+        self.worker.cancel(task_id);
+        let caller = cli_caller();
+        let del_resp = self.coordinator.control_task(
+            &caller,
+            &format!("cli-delfiles-{}", Uuid::new_v4()),
+            task_id,
+            rev,
+            ControlOp::DeleteFiles,
+            now_epoch_ms(),
+        );
+        if let Some(err) = del_resp.error {
+            return err_response(err);
+        }
+        let next_rev = self
+            .coordinator
+            .tasks
+            .get(task_id)
+            .map(|t| t.revision)
+            .unwrap_or(rev + 1);
+        let rm_resp = self.coordinator.control_task(
+            &caller,
+            &format!("cli-rmrec-{}", Uuid::new_v4()),
+            task_id,
+            next_rev,
+            ControlOp::RemoveRecord,
+            now_epoch_ms(),
+        );
+        if let Some(err) = rm_resp.error {
+            return err_response(err);
+        }
+        self.selected_task_ids.retain(|id| id != task_id);
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({
+            "removed_task_id": task_id,
+            "deleted_paths": deleted_paths,
+        }))
+    }
+
+    fn ipc_media_inspect(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Invalid URL");
+        };
+        let yt = extract_youtube_identity(raw_url);
+        let media_id = yt.as_ref().map(|(_, id)| id.clone());
+        let intent = media_id.as_ref().map(|_| default_media_intent());
+        let engine = select_download_engine(raw_url, intent.as_ref(), DownloadEngineMode::Auto);
+        let suggested = infer_filename_for_url(&parsed, media_id.as_deref());
+        IpcResponse::ok(serde_json::json!({
+            "url_redacted": crate::site_log::LogRedactor::redact_url(raw_url),
+            "routed_engine": engine,
+            "youtube_identity": yt,
+            "suggested_filename": suggested,
+            "media_intent": intent,
+        }))
+    }
+
+    fn ipc_batch_add(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(arr) = args.get("urls").and_then(|v| v.as_array()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'urls' array");
+        };
+        let lines: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        let parsed = match parse_batch_urls(&lines, 500) {
+            Ok(p) => p,
+            Err(err) => return err_response(err),
+        };
+        let queue = args
+            .get("queue")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main")
+            .to_string();
+        let start_now = args
+            .get("start_now")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut added_ids = Vec::new();
+        for item in &parsed {
+            if let Some(ref url) = item.valid_url {
+                let req_args = serde_json::json!({
+                    "url": url,
+                    "queue": queue,
+                    "start_now": start_now,
+                });
+                let resp = self.ipc_task_add(&req_args);
+                if resp.ok {
+                    if let Some(tid) = resp
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("task_id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        added_ids.push(tid.to_string());
+                    }
+                }
+            }
+        }
+        IpcResponse::ok(serde_json::json!({
+            "validated": parsed,
+            "added_task_ids": added_ids,
+        }))
+    }
+
+    fn ipc_batch_import(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(tasks_val) = args.get("tasks") else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'tasks' array");
+        };
+        let Ok(records) = serde_json::from_value::<Vec<TaskRecord>>(tasks_val.clone()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Invalid TaskRecord array");
+        };
+        let mut imported = 0usize;
+        for mut rec in records {
+            if self.coordinator.tasks.contains_key(&rec.task_id) {
+                continue;
+            }
+            if !rec.state.is_terminal() {
+                rec.state = TaskState::Queued;
+                rec.attempt_id = None;
+            }
+            rec.context_ref = None;
+            self.coordinator.tasks.insert(rec.task_id.clone(), rec);
+            imported += 1;
+        }
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({ "imported": imported }))
+    }
+
+    fn ipc_config_get(&self, args: &serde_json::Value) -> IpcResponse {
+        let full = serde_json::json!({
+            "close_to_tray": self.close_to_tray,
+            "default_download_dir": self.default_download_dir.clone().unwrap_or_else(default_download_directory),
+            "default_max_connections": self.default_max_connections,
+            "network_mode": self.network_mode,
+            "proxy_url": self.proxy_url,
+            "global_rate_limit_bps": self.worker.global_rate_limit(),
+        });
+        if let Some(key) = args.get("key").and_then(|v| v.as_str()) {
+            let Some(val) = full.get(key) else {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!("Unknown config key '{}'", key),
+                );
+            };
+            IpcResponse::ok(serde_json::json!({ "key": key, "value": val }))
+        } else {
+            IpcResponse::ok(full)
+        }
+    }
+
+    fn ipc_config_set(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(key) = args.get("key").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'key'");
+        };
+        let Some(raw_val) = args.get("value").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'value'");
+        };
+        match key {
+            "close_to_tray" => match raw_val.parse::<bool>() {
+                Ok(b) => self.close_to_tray = b,
+                Err(_) => {
+                    return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
+            },
+            "default_download_dir" => {
+                self.default_download_dir = if raw_val.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_val.trim().to_string())
+                };
+            }
+            "default_max_connections" => match raw_val.parse::<u8>() {
+                Ok(n) => self.default_max_connections = n.clamp(1, 16),
+                Err(_) => return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected 1..16"),
+            },
+            "global_rate_limit_bps" => match raw_val.parse::<u64>() {
+                Ok(bps) => self.worker.set_global_rate_limit(bps),
+                Err(_) => return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected u64"),
+            },
+            "network_mode" => match raw_val {
+                "system" | "manual" | "direct" => self.network_mode = raw_val.to_string(),
+                _ => {
+                    return IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Expected system|manual|direct",
+                    )
+                }
+            },
+            "proxy_url" => {
+                self.proxy_url = if raw_val.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_val.trim().to_string())
+                };
+            }
+            _ => {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!("Unknown config key '{}'", key),
+                );
+            }
+        }
+        self.persist_state();
+        self.ipc_config_get(&serde_json::json!({ "key": key }))
+    }
+
+    fn ipc_network_set(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(mode) = args.get("mode").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'mode'");
+        };
+        if !matches!(mode, "system" | "manual" | "direct") {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Invalid mode: expected system|manual|direct",
+            );
+        }
+        let proxy = args
+            .get("proxy")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if mode == "manual" && proxy.is_none() {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "Manual network mode requires --proxy <url>",
+            );
+        }
+        self.network_mode = mode.to_string();
+        self.proxy_url = proxy;
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({
+            "network_mode": self.network_mode,
+            "proxy_url": self.proxy_url,
+        }))
+    }
+
+    fn ipc_ui_open_dialog(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(name) = args.get("dialog").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'dialog'");
+        };
+        let action = match name {
+            "add" => AppAction::OpenAddUrl,
+            "info" => AppAction::OpenDownloadInfo,
+            "options" => AppAction::OpenOptions,
+            "scheduler" => AppAction::OpenScheduler,
+            "log" => AppAction::OpenTaskLog,
+            "about" => AppAction::OpenAbout,
+            _ => {
+                return IpcResponse::err(
+                    2,
+                    ErrorCode::InvalidRequest,
+                    format!("Unknown dialog '{}'; expected add|info|options|scheduler|log|about", name),
+                );
+            }
+        };
+        self.apply_action(action);
+        IpcResponse::ok(serde_json::json!({
+            "open_dialog": self.open_dialog.map(|d| format!("{:?}", d))
+        }))
+    }
+
+    fn ipc_logs_list(&self, args: &serde_json::Value) -> IpcResponse {
+        let task_id = args.get("task_id").and_then(|v| v.as_str());
+        let host = args
+            .get("host")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_ascii_lowercase());
+        let failed_only = args
+            .get("failed_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(50)
+            .clamp(1, 500) as usize;
+
+        let index_path = self.log_store.root_dir().join("index.jsonl");
+        let mut entries = Vec::new();
+        if let Ok(file) = File::open(&index_path) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok(item) = serde_json::from_str::<SiteIndexEntry>(&line) {
+                    if let Some(tid) = task_id {
+                        if item.task_id != tid {
+                            continue;
+                        }
+                    }
+                    if let Some(ref h) = host {
+                        if !item.host.to_ascii_lowercase().contains(h) {
+                            continue;
+                        }
+                    }
+                    if failed_only && item.outcome != "failed" {
+                        continue;
+                    }
+                    entries.push(item);
+                }
+            }
+        }
+        let start = entries.len().saturating_sub(limit);
+        IpcResponse::ok(serde_json::json!({
+            "log_root": self.log_store.root_dir(),
+            "site_dialogue_dir": self.log_store.site_dialogue_dir(),
+            "items": &entries[start..],
+        }))
+    }
+
+    fn find_latest_log_for_task(&self, task_id: &str) -> Option<PathBuf> {
+        let index_path = self.log_store.root_dir().join("index.jsonl");
+        if let Ok(file) = File::open(&index_path) {
+            let mut matched_rel = None;
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok(item) = serde_json::from_str::<SiteIndexEntry>(&line) {
+                    if item.task_id == task_id {
+                        matched_rel = Some(item.log_file_rel);
+                    }
+                }
+            }
+            if let Some(rel) = matched_rel {
+                let candidate = self.log_store.root_dir().join(rel);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        // Fallback: scan site-dialogue directories for `<task_id>__`
+        let prefix = format!("{}__", task_id);
+        let mut candidates = Vec::new();
+        if let Ok(days) = std::fs::read_dir(self.log_store.site_dialogue_dir()) {
+            for day in days.flatten() {
+                if let Ok(files) = std::fs::read_dir(day.path()) {
+                    for f in files.flatten() {
+                        if f.file_name().to_string_lossy().starts_with(&prefix) {
+                            candidates.push(f.path());
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort();
+        candidates.pop()
+    }
+
+    fn ipc_logs_tail(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(task_id) = args.get("task_id").and_then(|v| v.as_str()) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'task_id'");
+        };
+        let lines_limit = args
+            .get("lines")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(50)
+            .clamp(1, 1000) as usize;
+
+        let Some(path) = self.find_latest_log_for_task(task_id) else {
+            return IpcResponse::err(
+                10,
+                ErrorCode::NotFound,
+                format!("No site-dialogue log found for task '{}'", task_id),
+            );
+        };
+        let Ok(file) = File::open(&path) else {
+            return IpcResponse::err(10, ErrorCode::InternalError, "Failed to open log file");
+        };
+        let mut events = Vec::new();
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            if let Ok(evt) = serde_json::from_str::<SiteDialogueEvent>(&line) {
+                events.push(evt);
+            }
+        }
+        let start = events.len().saturating_sub(lines_limit);
+        IpcResponse::ok(serde_json::json!({
+            "task_id": task_id,
+            "log_file": path,
+            "events": &events[start..],
+        }))
+    }
+
+    fn ipc_logs_path(&self, args: &serde_json::Value) -> IpcResponse {
+        let task_log_file = args
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .and_then(|tid| self.find_latest_log_for_task(tid));
+        IpcResponse::ok(serde_json::json!({
+            "log_root": self.log_store.root_dir(),
+            "site_dialogue_dir": self.log_store.site_dialogue_dir(),
+            "index_file": self.log_store.root_dir().join("index.jsonl"),
+            "task_log_file": task_log_file,
+        }))
+    }
+
+    fn ipc_doctor(&self, args: &serde_json::Value) -> IpcResponse {
+        let verify_components = args
+            .get("verify_components")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let root = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let runtime_lock = root.join("COMPONENT_LOCK.json");
+        let raw_lock = std::fs::read_to_string(&runtime_lock)
+            .unwrap_or_else(|_| include_str!("../../../COMPONENT_LOCK.json").to_string());
+        let parsed_lock: Result<ComponentLockManifest, _> = serde_json::from_str(&raw_lock);
+        let (lock_status, verify_error) = match parsed_lock {
+            Ok(m) => {
+                let err = if verify_components {
+                    m.verify_ready_for_execution(&root)
+                        .err()
+                        .map(|e| e.message)
+                } else {
+                    None
+                };
+                (m.status, err)
+            }
+            Err(e) => ("invalid_manifest".to_string(), Some(e.to_string())),
+        };
+        IpcResponse::ok(serde_json::json!({
+            "project": "RustCatch",
+            "protocol_version": 1,
+            "pid": std::process::id(),
+            "native_host": "com.rustcatch.bridge",
+            "component_lock_status": lock_status,
+            "component_verify_error": verify_error,
+            "data_dir": self.state_store.as_ref().map(|s| s.root_dir().to_path_buf()),
+            "log_dir": self.log_store.root_dir(),
+            "site_dialogue_dir": self.log_store.site_dialogue_dir(),
+            "task_count": self.coordinator.tasks.len(),
+            "global_rate_limit_bps": self.worker.global_rate_limit(),
+            "secrets_redacted": true,
+        }))
+    }
+
+    pub fn ui_dialog_count_hint(&self) -> usize {
+        let _ = UiDialog::About;
+        self.coordinator.tasks.len()
+    }
+}
+
+/// Runs the core service without a GUI window, serving IPC requests until `daemon.stop`.
+pub fn run_headless_daemon(data_dir: PathBuf, log_dir: PathBuf) -> std::io::Result<()> {
+    let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
+    app.attach_ipc_server(&data_dir, &log_dir, None)?;
+    app.log_store
+        .append_daemon("info", "daemon", "Started headless RustCatch core service");
+
+    while !app.pending_shutdown {
+        app.drain_worker_events();
+        app.drain_ipc_requests();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    app.log_store
+        .append_daemon("info", "daemon", "Headless RustCatch core service stopped cleanly");
+    Ok(())
+}

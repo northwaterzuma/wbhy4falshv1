@@ -8,6 +8,9 @@ use std::time::Duration;
 impl eframe::App for RustCatchDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
+        if self.drain_ipc_requests() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let mut action: Option<AppAction> = None;
 
         egui::TopBottomPanel::top("idm_menu_and_toolbar").show(ctx, |ui| {

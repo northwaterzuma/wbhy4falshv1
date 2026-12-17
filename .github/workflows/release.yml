@@ -116,7 +116,7 @@ jobs:
           Copy-Item extension/* dist/rustcatch-win64/extension/ -Recurse
           Copy-Item dist/components/* dist/rustcatch-win64/components/ -Recurse -Force
           Copy-Item dist/resolved-COMPONENT_LOCK.json dist/rustcatch-win64/COMPONENT_LOCK.json -Force
-          Copy-Item THIRD_PARTY_NOTICES, LICENSE, examples/config.toml dist/rustcatch-win64/
+          Copy-Item THIRD_PARTY_NOTICES, LICENSE, agent.md, examples/config.toml dist/rustcatch-win64/
           Compress-Archive -Path dist/rustcatch-win64/* -DestinationPath dist/rustcatch-win64-portable-unsigned-test.zip
 
       - name: Upload Release Bundle

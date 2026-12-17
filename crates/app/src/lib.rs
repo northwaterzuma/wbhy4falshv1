@@ -1,8 +1,10 @@
 pub mod app;
 pub mod batch;
 pub mod capture;
+pub mod control_ipc;
 pub mod fonts;
 pub mod grabber;
+pub mod ipc_dispatch;
 pub mod model;
 pub mod process_tree;
 pub mod queue;
@@ -16,7 +18,9 @@ pub mod ui;
 
 pub use batch::*;
 pub use capture::*;
+pub use control_ipc::*;
 pub use grabber::*;
+pub use ipc_dispatch::*;
 pub use model::*;
 pub use process_tree::*;
 pub use queue::*;

@@ -1,13 +1,25 @@
-//! `rustcatch-cli` command parser and exit-code mapper:
-//! 0 = Accepted/Query Ok, 2 = Invalid Arguments, 3 = Service Unreachable,
+//! `rustcatch-cli`: full 1:1 command-line controller for RustCatch core service & GUI.
+//! Standard exit codes:
+//! 0 = Ok, 2 = Invalid Arguments, 3 = Service Unreachable,
 //! 4 = Permission/Context Error, 5 = State/Revision Conflict, 10 = Execution Failed.
 
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use mdm_app::{
+    ControlIpcClient, IpcClientError, IpcResponse, default_data_directory, default_log_directory,
+};
 use mdm_ipc::ErrorCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub fn map_error_to_exit_code(code: ErrorCode) -> i32 {
     match code {
         ErrorCode::InvalidRequest | ErrorCode::UnsupportedVersion | ErrorCode::TooLarge => 2,
-        ErrorCode::PermissionDenied | ErrorCode::ContextExpired | ErrorCode::AuthRequired | ErrorCode::AuthRejected => 4,
+        ErrorCode::PermissionDenied
+        | ErrorCode::ContextExpired
+        | ErrorCode::AuthRequired
+        | ErrorCode::AuthRejected => 4,
         ErrorCode::InvalidState
         | ErrorCode::IdempotencyConflict
         | ErrorCode::RevisionConflict
@@ -18,7 +30,10 @@ pub fn map_error_to_exit_code(code: ErrorCode) -> i32 {
 }
 
 /// Generates platform-specific Native Messaging host manifest JSON (`com.rustcatch.bridge.json`).
-pub fn generate_native_host_manifest(host_exe_abs_path: &str, allowed_extension_ids: &[String]) -> serde_json::Value {
+pub fn generate_native_host_manifest(
+    host_exe_abs_path: &str,
+    allowed_extension_ids: &[String],
+) -> serde_json::Value {
     let origins: Vec<String> = allowed_extension_ids
         .iter()
         .map(|id| format!("chrome-extension://{}/", id.trim_matches('/')))
@@ -30,4 +45,925 @@ pub fn generate_native_host_manifest(host_exe_abs_path: &str, allowed_extension_
         "type": "stdio",
         "allowed_origins": origins
     })
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rustcatch-cli",
+    version,
+    about = "RustCatch Download Manager CLI (1:1 control for GUI, headless daemon, and AI agents)"
+)]
+pub struct Cli {
+    /// Emit compact machine-readable JSON output
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Suppress informational output
+    #[arg(long, global = true)]
+    pub quiet: bool,
+
+    /// Override data directory (default: RUSTCATCH_DATA_DIR or <exe_dir>/data)
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Override log directory (default: RUSTCATCH_LOG_DIR or <exe_dir>/logs)
+    #[arg(long, global = true)]
+    pub log_dir: Option<PathBuf>,
+
+    /// IPC request timeout in milliseconds
+    #[arg(long, global = true, default_value_t = 5000)]
+    pub timeout_ms: u64,
+
+    /// Do not auto-start headless daemon if no running instance is found
+    #[arg(long, global = true)]
+    pub no_autostart: bool,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Manage download tasks
+    Task(TaskCmd),
+    /// Inspect media URL routing and metadata
+    Media(MediaCmd),
+    /// Batch URL ingestion and redacted import/export
+    Batch(BatchCmd),
+    /// Queue status and batch start/stop
+    Queue(QueueCmd),
+    /// Read and update persisted configuration
+    Config(ConfigCmd),
+    /// Read and update global bandwidth limits
+    Limit(LimitCmd),
+    /// Read and update network/proxy mode
+    Network(NetworkCmd),
+    /// Control and inspect live GUI state
+    Ui(UiCmd),
+    /// Query redacted site-dialogue logs and run retention cleanup
+    Logs(LogsCmd),
+    /// Inspect or stop the background core daemon
+    Daemon(DaemonCmd),
+    /// Run health and component lock diagnostics
+    Doctor(DoctorArgs),
+    /// Generate Chrome/Edge Native Messaging host manifest
+    RegisterHost(RegisterHostArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TaskCmd {
+    #[command(subcommand)]
+    pub action: TaskSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskSubcmd {
+    /// Add a new HTTP/HTTPS or video URL download task
+    Add {
+        url: String,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        queue: Option<String>,
+        #[arg(long)]
+        connections: Option<u8>,
+        #[arg(long, value_parser = ["auto", "native", "ytdlp"])]
+        engine: Option<String>,
+        #[arg(long)]
+        queued: bool,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long, default_value_t = 300)]
+        timeout_sec: u64,
+    },
+    /// List tasks with optional filters
+    List {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        queue: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: u64,
+    },
+    /// Show detailed task status and artifact paths
+    Show { task_id: String },
+    /// Pause one task or all active tasks
+    Pause {
+        task_id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Resume one task or all paused/queued/failed tasks
+    Resume {
+        task_id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Retry a failed/paused task
+    Retry { task_id: String },
+    /// Cancel a task
+    Cancel { task_id: String },
+    /// Edit task filename, output directory, or queue
+    Edit {
+        task_id: String,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long)]
+        queue: Option<String>,
+    },
+    /// Remove task record without deleting downloaded disk files
+    Remove { task_id: String },
+    /// Remove task record AND delete owned disk files (requires --confirm-delete-files)
+    DeleteFiles {
+        task_id: String,
+        #[arg(long)]
+        confirm_delete_files: bool,
+    },
+    /// Wait until a task reaches Completed, Failed, or Cancelled
+    Wait {
+        task_id: String,
+        #[arg(long, default_value_t = 300)]
+        timeout_sec: u64,
+    },
+    /// Open completed artifact with system default application
+    Open { task_id: String },
+    /// Reveal completed artifact in OS file manager
+    Reveal { task_id: String },
+}
+
+#[derive(Debug, Args)]
+pub struct MediaCmd {
+    #[command(subcommand)]
+    pub action: MediaSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MediaSubcmd {
+    /// Inspect URL routing and suggested media metadata
+    Inspect { url: String },
+}
+
+#[derive(Debug, Args)]
+pub struct BatchCmd {
+    #[command(subcommand)]
+    pub action: BatchSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BatchSubcmd {
+    /// Add multiple URLs from a text file (one URL per line)
+    Add {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        queue: Option<String>,
+        #[arg(long)]
+        start_now: bool,
+    },
+    /// Export redacted task bundle to a JSON file
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Import task bundle from a JSON file (queued, not auto-started)
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct QueueCmd {
+    #[command(subcommand)]
+    pub action: QueueSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueSubcmd {
+    /// Show queue status and task count
+    List,
+    /// Start all queued tasks
+    Start,
+    /// Pause all running tasks
+    Stop,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigCmd {
+    #[command(subcommand)]
+    pub action: ConfigSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigSubcmd {
+    /// Get one or all configuration values
+    Get { key: Option<String> },
+    /// Update a configuration value
+    Set { key: String, value: String },
+}
+
+#[derive(Debug, Args)]
+pub struct LimitCmd {
+    #[command(subcommand)]
+    pub action: LimitSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LimitSubcmd {
+    /// Get current global speed limit (bytes/sec)
+    Get,
+    /// Set global speed limit in bytes/sec (0 = unlimited)
+    Set {
+        #[arg(long)]
+        global_bps: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct NetworkCmd {
+    #[command(subcommand)]
+    pub action: NetworkSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NetworkSubcmd {
+    /// Get current network/proxy mode
+    Get,
+    /// Set network mode (system|manual|direct) and optional proxy URL
+    Set {
+        #[arg(long, value_parser = ["system", "manual", "direct"])]
+        mode: String,
+        #[arg(long)]
+        proxy: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct UiCmd {
+    #[command(subcommand)]
+    pub action: UiSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UiSubcmd {
+    /// Inspect live GUI selection and open dialog state
+    Status,
+    /// Switch active category filter in GUI
+    SelectCategory { category: String },
+    /// Open a GUI dialog (add|info|options|scheduler|log|about)
+    OpenDialog { dialog: String },
+    /// Close any currently open GUI dialog
+    CloseDialog,
+}
+
+#[derive(Debug, Args)]
+pub struct LogsCmd {
+    #[command(subcommand)]
+    pub action: LogsSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LogsSubcmd {
+    /// List indexed site-dialogue runs
+    List {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        failed_only: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    /// Show the last N JSONL site-dialogue events for a task
+    Tail {
+        task_id: String,
+        #[arg(long, default_value_t = 50)]
+        lines: u64,
+    },
+    /// Print absolute paths for log root, site-dialogue dir, and optional task log
+    Path {
+        #[arg(long)]
+        task: Option<String>,
+    },
+    /// Trigger log retention cleanup (14d / 200 MiB cap)
+    Cleanup,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonCmd {
+    #[command(subcommand)]
+    pub action: DaemonSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonSubcmd {
+    /// Show core service PID and status
+    Status,
+    /// Gracefully stop the background core daemon
+    Stop,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Verify component binaries against COMPONENT_LOCK.json SHA-256 digests
+    #[arg(long)]
+    pub verify_components: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RegisterHostArgs {
+    #[arg(long, default_value = "rustcatch-nmhost.exe")]
+    pub exe: String,
+    #[arg(long, default_value = "rustcatchdevid000000000000000000")]
+    pub extension_id: String,
+}
+
+/// Exposes the complete `clap::Command` tree for documentation drift verification tests.
+pub fn build_cli_command() -> clap::Command {
+    Cli::command()
+}
+
+pub fn run_cli_from_env() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let (code, output) = run_cli_from_args(&args);
+    if !output.is_empty() {
+        if code == 0 {
+            println!("{}", output);
+        } else {
+            eprintln!("{}", output);
+        }
+    }
+    code
+}
+
+pub fn run_cli_from_args(args: &[String]) -> (i32, String) {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(err) => {
+            use clap::error::ErrorKind;
+            let code = match err.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => 0,
+                _ => 2,
+            };
+            return (code, err.to_string().trim_end().to_string());
+        }
+    };
+
+    let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_directory);
+    let log_dir = cli.log_dir.clone().unwrap_or_else(default_log_directory);
+
+    if let Commands::RegisterHost(ref host_args) = cli.command {
+        let manifest = generate_native_host_manifest(
+            &host_args.exe,
+            &[host_args.extension_id.clone()],
+        );
+        let out = if cli.quiet {
+            String::new()
+        } else if cli.json {
+            serde_json::to_string(&manifest).unwrap_or_default()
+        } else {
+            serde_json::to_string_pretty(&manifest).unwrap_or_default()
+        };
+        return (0, out);
+    }
+
+    let (code, val) = dispatch_command(&cli, &data_dir, &log_dir);
+    let rendered = if cli.quiet && code == 0 {
+        String::new()
+    } else if cli.json {
+        serde_json::to_string(&val).unwrap_or_default()
+    } else {
+        serde_json::to_string_pretty(&val).unwrap_or_default()
+    };
+    (code, rendered)
+}
+
+fn format_ipc_response(resp: IpcResponse) -> (i32, serde_json::Value) {
+    if resp.ok {
+        (0, resp.data.unwrap_or_else(|| serde_json::json!({"ok": true})))
+    } else {
+        (
+            resp.exit_code,
+            serde_json::json!({
+                "ok": false,
+                "exit_code": resp.exit_code,
+                "error": resp.error,
+            }),
+        )
+    }
+}
+
+fn resolve_daemon_binary() -> PathBuf {
+    if let Ok(custom) = std::env::var("RUSTCATCH_DAEMON_BIN") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        "rustcatch.exe"
+    } else {
+        "rustcatch"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+fn ensure_service_and_send(
+    data_dir: &Path,
+    log_dir: &Path,
+    command: &str,
+    args: serde_json::Value,
+    timeout_ms: u64,
+    no_autostart: bool,
+) -> (i32, serde_json::Value) {
+    match ControlIpcClient::send_request(data_dir, command, args.clone(), timeout_ms) {
+        Ok(resp) => return format_ipc_response(resp),
+        Err(IpcClientError::ProtocolError(msg)) => {
+            return (
+                2,
+                serde_json::json!({
+                    "ok": false,
+                    "exit_code": 2,
+                    "error": { "code": "InvalidRequest", "message": msg }
+                }),
+            );
+        }
+        Err(IpcClientError::ServiceUnreachable(msg)) => {
+            if no_autostart {
+                return (
+                    3,
+                    serde_json::json!({
+                        "ok": false,
+                        "exit_code": 3,
+                        "error": { "code": "ServiceUnreachable", "message": msg }
+                    }),
+                );
+            }
+        }
+    }
+
+    let daemon_bin = resolve_daemon_binary();
+    let mut cmd = Command::new(&daemon_bin);
+    cmd.arg("--headless")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--log-dir")
+        .arg(log_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if let Err(err) = cmd.spawn() {
+        return (
+            3,
+            serde_json::json!({
+                "ok": false,
+                "exit_code": 3,
+                "error": {
+                    "code": "ServiceUnreachable",
+                    "message": format!("Failed to autostart headless daemon '{}': {}", daemon_bin.display(), err)
+                }
+            }),
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < deadline {
+        if ControlIpcClient::load_endpoint(data_dir).is_some() {
+            if let Ok(resp) = ControlIpcClient::send_request(data_dir, command, args.clone(), timeout_ms) {
+                return format_ipc_response(resp);
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    (
+        3,
+        serde_json::json!({
+            "ok": false,
+            "exit_code": 3,
+            "error": {
+                "code": "ServiceUnreachable",
+                "message": "Timed out waiting for headless daemon IPC endpoint"
+            }
+        }),
+    )
+}
+
+fn wait_for_task(
+    data_dir: &Path,
+    log_dir: &Path,
+    task_id: &str,
+    timeout_sec: u64,
+    timeout_ms: u64,
+    no_autostart: bool,
+) -> (i32, serde_json::Value) {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    loop {
+        let (code, val) = ensure_service_and_send(
+            data_dir,
+            log_dir,
+            "task.show",
+            serde_json::json!({ "task_id": task_id }),
+            timeout_ms,
+            no_autostart,
+        );
+        if code != 0 {
+            return (code, val);
+        }
+        let state = val
+            .get("snapshot")
+            .and_then(|s| s.get("state"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        if state == "Completed" {
+            return (0, val);
+        }
+        if state == "Failed" || state == "Cancelled" {
+            return (10, val);
+        }
+        if Instant::now() >= deadline {
+            return (
+                10,
+                serde_json::json!({
+                    "ok": false,
+                    "exit_code": 10,
+                    "error": {
+                        "code": "InternalError",
+                        "message": format!("Timed out waiting for task '{}' (last state={})", task_id, state)
+                    },
+                    "last_task": val,
+                }),
+            );
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+}
+
+fn open_or_reveal_artifact(path: &Path, reveal: bool) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if reveal {
+            Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn()?;
+        } else {
+            Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(path)
+                .spawn()?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(path).spawn()?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if reveal {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        Command::new("xdg-open").arg(target).spawn()?;
+        return Ok(());
+    }
+}
+
+fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_json::Value) {
+    let call = |cmd: &str, args: serde_json::Value| {
+        ensure_service_and_send(data_dir, log_dir, cmd, args, cli.timeout_ms, cli.no_autostart)
+    };
+
+    match &cli.command {
+        Commands::Task(task_cmd) => match &task_cmd.action {
+            TaskSubcmd::Add {
+                url,
+                filename,
+                out_dir,
+                category,
+                queue,
+                connections,
+                engine,
+                queued,
+                idempotency_key,
+                wait,
+                timeout_sec,
+            } => {
+                let (code, val) = call(
+                    "task.add",
+                    serde_json::json!({
+                        "url": url,
+                        "filename": filename,
+                        "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                        "category": category,
+                        "queue": queue,
+                        "connections": connections,
+                        "engine": engine,
+                        "start_now": !queued,
+                        "idempotency_key": idempotency_key,
+                    }),
+                );
+                if code != 0 || !wait {
+                    return (code, val);
+                }
+                let Some(task_id) = val.get("task_id").and_then(|v| v.as_str()) else {
+                    return (10, val);
+                };
+                wait_for_task(
+                    data_dir,
+                    log_dir,
+                    task_id,
+                    *timeout_sec,
+                    cli.timeout_ms,
+                    cli.no_autostart,
+                )
+            }
+            TaskSubcmd::List {
+                category,
+                state,
+                queue,
+                search,
+                limit,
+            } => call(
+                "task.list",
+                serde_json::json!({
+                    "category": category,
+                    "state": state,
+                    "queue": queue,
+                    "search": search,
+                    "limit": limit,
+                }),
+            ),
+            TaskSubcmd::Show { task_id } => call("task.show", serde_json::json!({ "task_id": task_id })),
+            TaskSubcmd::Pause { task_id, all } => call(
+                "task.pause",
+                serde_json::json!({ "task_id": task_id, "all": all }),
+            ),
+            TaskSubcmd::Resume { task_id, all } => call(
+                "task.resume",
+                serde_json::json!({ "task_id": task_id, "all": all }),
+            ),
+            TaskSubcmd::Retry { task_id } => call("task.retry", serde_json::json!({ "task_id": task_id })),
+            TaskSubcmd::Cancel { task_id } => call("task.cancel", serde_json::json!({ "task_id": task_id })),
+            TaskSubcmd::Edit {
+                task_id,
+                filename,
+                out_dir,
+                queue,
+            } => call(
+                "task.edit",
+                serde_json::json!({
+                    "task_id": task_id,
+                    "filename": filename,
+                    "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "queue": queue,
+                }),
+            ),
+            TaskSubcmd::Remove { task_id } => {
+                call("task.remove", serde_json::json!({ "task_id": task_id }))
+            }
+            TaskSubcmd::DeleteFiles {
+                task_id,
+                confirm_delete_files,
+            } => call(
+                "task.delete_files",
+                serde_json::json!({
+                    "task_id": task_id,
+                    "confirm_delete_files": confirm_delete_files,
+                }),
+            ),
+            TaskSubcmd::Wait {
+                task_id,
+                timeout_sec,
+            } => wait_for_task(
+                data_dir,
+                log_dir,
+                task_id,
+                *timeout_sec,
+                cli.timeout_ms,
+                cli.no_autostart,
+            ),
+            TaskSubcmd::Open { task_id } | TaskSubcmd::Reveal { task_id } => {
+                let reveal = matches!(task_cmd.action, TaskSubcmd::Reveal { .. });
+                let (code, val) = call("task.show", serde_json::json!({ "task_id": task_id }));
+                if code != 0 {
+                    return (code, val);
+                }
+                let path_opt = val
+                    .get("owned_artifact_paths")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str());
+                let Some(path_str) = path_opt else {
+                    return (
+                        10,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 10,
+                            "error": { "code": "NotFound", "message": "Task has no completed artifact path yet" }
+                        }),
+                    );
+                };
+                let p = Path::new(path_str);
+                if !p.exists() {
+                    return (
+                        10,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 10,
+                            "error": { "code": "NotFound", "message": format!("Artifact missing on disk: {}", path_str) }
+                        }),
+                    );
+                }
+                match open_or_reveal_artifact(p, reveal) {
+                    Ok(()) => (0, serde_json::json!({ "path": path_str, "revealed": reveal })),
+                    Err(e) => (
+                        10,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 10,
+                            "error": { "code": "InternalError", "message": e.to_string() }
+                        }),
+                    ),
+                }
+            }
+        },
+        Commands::Media(m) => match &m.action {
+            MediaSubcmd::Inspect { url } => call("media.inspect", serde_json::json!({ "url": url })),
+        },
+        Commands::Batch(b) => match &b.action {
+            BatchSubcmd::Add {
+                file,
+                queue,
+                start_now,
+            } => {
+                let Ok(content) = std::fs::read_to_string(file) else {
+                    return (
+                        2,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 2,
+                            "error": { "code": "InvalidRequest", "message": format!("Failed to read batch file: {}", file.display()) }
+                        }),
+                    );
+                };
+                let urls: Vec<String> = content.lines().map(str::to_string).collect();
+                call(
+                    "batch.add",
+                    serde_json::json!({
+                        "urls": urls,
+                        "queue": queue,
+                        "start_now": start_now,
+                    }),
+                )
+            }
+            BatchSubcmd::Export { out } => {
+                let (code, val) = call("batch.export", serde_json::json!({}));
+                if code != 0 {
+                    return (code, val);
+                }
+                let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+                if let Err(e) = std::fs::write(out, text) {
+                    return (
+                        10,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 10,
+                            "error": { "code": "InternalError", "message": e.to_string() }
+                        }),
+                    );
+                }
+                (0, serde_json::json!({ "exported_to": out, "bundle": val }))
+            }
+            BatchSubcmd::Import { file } => {
+                let Ok(content) = std::fs::read_to_string(file) else {
+                    return (
+                        2,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 2,
+                            "error": { "code": "InvalidRequest", "message": format!("Failed to read import file: {}", file.display()) }
+                        }),
+                    );
+                };
+                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) else {
+                    return (
+                        2,
+                        serde_json::json!({
+                            "ok": false,
+                            "exit_code": 2,
+                            "error": { "code": "InvalidRequest", "message": "Invalid JSON in import file" }
+                        }),
+                    );
+                };
+                let tasks = parsed
+                    .get("tasks")
+                    .cloned()
+                    .unwrap_or(parsed);
+                call("batch.import", serde_json::json!({ "tasks": tasks }))
+            }
+        },
+        Commands::Queue(q) => match &q.action {
+            QueueSubcmd::List => call("queue.list", serde_json::json!({})),
+            QueueSubcmd::Start => call("queue.start", serde_json::json!({})),
+            QueueSubcmd::Stop => call("queue.stop", serde_json::json!({})),
+        },
+        Commands::Config(c) => match &c.action {
+            ConfigSubcmd::Get { key } => call("config.get", serde_json::json!({ "key": key })),
+            ConfigSubcmd::Set { key, value } => call(
+                "config.set",
+                serde_json::json!({ "key": key, "value": value }),
+            ),
+        },
+        Commands::Limit(l) => match &l.action {
+            LimitSubcmd::Get => call("limit.get", serde_json::json!({})),
+            LimitSubcmd::Set { global_bps } => {
+                call("limit.set", serde_json::json!({ "global_bps": global_bps }))
+            }
+        },
+        Commands::Network(n) => match &n.action {
+            NetworkSubcmd::Get => call("network.get", serde_json::json!({})),
+            NetworkSubcmd::Set { mode, proxy } => call(
+                "network.set",
+                serde_json::json!({ "mode": mode, "proxy": proxy }),
+            ),
+        },
+        Commands::Ui(u) => match &u.action {
+            UiSubcmd::Status => call("ui.status", serde_json::json!({})),
+            UiSubcmd::SelectCategory { category } => call(
+                "ui.select_category",
+                serde_json::json!({ "category": category }),
+            ),
+            UiSubcmd::OpenDialog { dialog } => {
+                call("ui.open_dialog", serde_json::json!({ "dialog": dialog }))
+            }
+            UiSubcmd::CloseDialog => call("ui.close_dialog", serde_json::json!({})),
+        },
+        Commands::Logs(l) => match &l.action {
+            LogsSubcmd::List {
+                task,
+                host,
+                failed_only,
+                limit,
+            } => call(
+                "logs.list",
+                serde_json::json!({
+                    "task_id": task,
+                    "host": host,
+                    "failed_only": failed_only,
+                    "limit": limit,
+                }),
+            ),
+            LogsSubcmd::Tail { task_id, lines } => call(
+                "logs.tail",
+                serde_json::json!({ "task_id": task_id, "lines": lines }),
+            ),
+            LogsSubcmd::Path { task } => call("logs.path", serde_json::json!({ "task_id": task })),
+            LogsSubcmd::Cleanup => call("logs.cleanup", serde_json::json!({})),
+        },
+        Commands::Daemon(d) => match &d.action {
+            DaemonSubcmd::Status => call("daemon.status", serde_json::json!({})),
+            DaemonSubcmd::Stop => call("daemon.stop", serde_json::json!({})),
+        },
+        Commands::Doctor(d) => call(
+            "doctor",
+            serde_json::json!({ "verify_components": d.verify_components }),
+        ),
+        Commands::RegisterHost(_) => unreachable!("handled prior to IPC dispatch"),
+    }
 }

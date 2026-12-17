@@ -87,6 +87,7 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/rustcatch*
             extension/
+            agent.md
             COMPONENT_LOCK.json
             THIRD_PARTY_NOTICES
             LICENSE

@@ -12,6 +12,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+fn default_max_connections() -> u8 {
+    8
+}
+
+fn default_network_mode() -> String {
+    "system".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub schema_version: u32,
@@ -23,6 +31,16 @@ pub struct PersistedState {
     pub tombstones: Vec<(String, String, u64)>,
     pub add_url_history: Vec<String>,
     pub close_to_tray: bool,
+    #[serde(default)]
+    pub global_rate_limit_bps: u64,
+    #[serde(default = "default_max_connections")]
+    pub default_max_connections: u8,
+    #[serde(default = "default_network_mode")]
+    pub network_mode: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub default_download_dir: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -37,6 +55,11 @@ impl Default for PersistedState {
             tombstones: Vec::new(),
             add_url_history: Vec::new(),
             close_to_tray: true,
+            global_rate_limit_bps: 0,
+            default_max_connections: default_max_connections(),
+            network_mode: default_network_mode(),
+            proxy_url: None,
+            default_download_dir: None,
         }
     }
 }

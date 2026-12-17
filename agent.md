@@ -1,0 +1,136 @@
+# RustCatch CLI Agent 操作手册 (`agent.md`)
+
+> 本文档是 **RustCatch Download Manager** 对 AI Agent 与自动化脚本的唯一权威命令行契约。
+> 无论 GUI 是否启动，`rustcatch-cli` 均可通过本机控制面 IPC 直接指挥唯一核心服务干活；若后台未运行，默认自动静默拉起 `rustcatch --headless` 并在同目录或 `--data-dir`/`--log-dir` 上协同运行。
+
+---
+
+## 一、3 步快速上手
+
+1. **健康与目录自检**：
+   ```powershell
+   rustcatch-cli doctor --json
+   ```
+2. **添加下载并等待完成**（直链自动走原生多段 HTTP Range 引擎；视频站/HLS/DASH 自动走受控 `yt-dlp`）：
+   ```powershell
+   rustcatch-cli task add "https://example.com/archive.zip" --filename archive.zip --out-dir ./Downloads --wait --json
+   ```
+3. **失败时秒级定位网站对话日志**（全部敏感头与签名参数已强制脱敏）：
+   ```powershell
+   rustcatch-cli logs list --failed-only --json
+   rustcatch-cli logs tail task-1 --lines 50 --json
+   ```
+
+---
+
+## 二、全局参数与确定性退出码
+
+### 全局参数（所有子命令均可用）
+- `--json`：输出单行紧凑 JSON（AI/脚本调用**必加**）。
+- `--quiet`：成功时静默不打印标准输出。
+- `--data-dir <PATH>`：覆盖状态持久化与 IPC 发现文件目录（默认环境变量 `RUSTCATCH_DATA_DIR` 或 `<exe_dir>/data`）。
+- `--log-dir <PATH>`：覆盖独立日志根目录（默认环境变量 `RUSTCATCH_LOG_DIR` 或 `<exe_dir>/logs`）。
+- `--timeout-ms <N>`：单次 IPC 请求超时毫秒数（默认 `5000`）。
+- `--no-autostart`：核心服务未运行时不自动拉起 `--headless`，直接返回退出码 `3`。
+
+### 退出码决策表
+
+| 退出码 | 语义 | AI 处理建议 |
+|---:|---|---|
+| `0` | 成功 / 查询正常 | 读取 stdout JSON 结果 |
+| `2` | 参数非法 / 格式错误 / 不支持的版本 | 修正命令行参数或 URL/文件名格式 |
+| `3` | 核心服务不可达（仅 `--no-autostart` 或拉起失败时） | 去掉 `--no-autostart` 重试，或检查 `rustcatch.exe` 路径 |
+| `4` | 权限拒绝（如删除文件缺少 `--confirm-delete-files`） | 仅在用户明确授权后补充安全确认参数 |
+| `5` | 状态或版本冲突（如对已完成任务 `pause`） | 先用 `task show <id> --json` 刷新最新状态 |
+| `10` | 运行执行失败 / 任务未找到 / 等待超时 | 调用 `logs tail <task_id> --json` 排查 `site-dialogue` 根因 |
+
+---
+
+## 三、全量命令与参数速查（1:1 覆盖所有软件交互）
+
+### 1. `task` —— 下载任务全生命周期管理
+- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ytdlp>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
+  - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
+- `task list [--category <cat>] [--state <state>] [--queue <id>] [--search <kw>] [--limit <N>]`
+- `task show <task_id>`：返回快照、速度、`owned_artifact_paths`、错误码与原因（URL 已脱敏）。
+- `task pause [<task_id>] [--all]`：暂停指定任务或全部活跃任务（立即释放断点并终止子进程树）。
+- `task resume [<task_id>] [--all]`：恢复指定任务或全部可恢复任务（从断点检查点精准续传）。
+- `task retry <task_id>`：重试失败/暂停任务。
+- `task cancel <task_id>`：取消任务。
+- `task edit <task_id> [--filename <name>] [--out-dir <dir>] [--queue <id>]`：修改任务输出名、目录或队列。
+- `task remove <task_id>`：仅移除列表记录，**绝不删除磁盘文件**。
+- `task delete-files <task_id> --confirm-delete-files`：移除记录并删除已登记的磁盘成品（不带 `--confirm-delete-files` 固定返回退出码 `4`）。
+- `task wait <task_id> [--timeout-sec <N>]`：阻塞等待任务终态。
+- `task open <task_id>`：用系统默认程序打开已完成文件。
+- `task reveal <task_id>`：在系统文件管理器中定位已完成文件。
+
+### 2. `media` —— 媒体路由与探测
+- `media inspect <url>`：返回将被路由的引擎（`native_http` 或 `ytdlp`）、YouTube 标准化 ID 与推荐文件名。
+
+### 3. `batch` —— 批量导入与脱敏导出
+- `batch add --file <urls.txt> [--queue <id>] [--start-now]`：按行校验并去重导入 URL 列表。
+- `batch export --out <bundle.json>`：导出强制脱敏的任务清单（不含凭据、`context_ref` 与敏感参数）。
+- `batch import --file <bundle.json>`：安全导入任务为 `Queued`（不自动触发全量下载）。
+
+### 4. `queue` —— 队列批量调度
+- `queue list`：查询队列运行状态与任务数。
+- `queue start`：启动所有 `Queued` 任务。
+- `queue stop`：暂停所有活跃任务。
+
+### 5. `config` —— 持久化配置读写
+- `config get [<key>]`：查看全部或单项配置（`close_to_tray`, `default_download_dir`, `default_max_connections`, `network_mode`, `proxy_url`, `global_rate_limit_bps`）。
+- `config set <key> <value>`：修改并立即持久化配置。
+
+### 6. `limit` —— 全局限速控制（同时作用于原生 HTTP 与受控媒体引擎）
+- `limit get`：读取当前全局限速（bytes/sec，`0` 表示不限速）。
+- `limit set --global-bps <N>`：动态调整全局带宽上限并落盘。
+
+### 7. `network` —— 网络与代理策略
+- `network get`：查看当前网络模式与代理地址。
+- `network set --mode <system|manual|direct> [--proxy <url>]`：切换代理模式（`manual` 必须提供 `--proxy`，严禁失败后静默直连）。
+
+### 8. `ui` —— 实时界面联动（当 GUI 运行时即时生效）
+- `ui status`：查看当前选中的分类、打开的弹窗与状态栏摘要。
+- `ui select-category <category>`：切换主窗口分类过滤（如 `"已完成 (Finished)"`）。
+- `ui open-dialog <add|info|options|scheduler|log|about>`：唤起对应界面弹窗。
+- `ui close-dialog`：关闭当前弹窗。
+
+### 9. `logs` —— 独立网站对话日志排障与清理
+- `logs list [--task <id>] [--host <domain>] [--failed-only] [--limit <N>]`：检索 `<log_dir>/index.jsonl`。
+- `logs tail <task_id> [--lines <N>]`：读取指定任务最新 `site-dialogue` JSONL 事件。
+- `logs path [--task <id>]`：返回日志根目录、`site-dialogue` 目录及任务日志绝对路径。
+- `logs cleanup`：执行 14 天 / 200 MiB 日志保留策略清理并生成 `retention.json`。
+
+### 10. `daemon` —— 后台核心服务控制
+- `daemon status`：查询核心服务 PID、任务数与队列状态。
+- `daemon stop`：保存状态并优雅退出后台核心服务（删除 `control.endpoint.json`）。
+
+### 11. `doctor` & `register-host` —— 诊断与浏览器宿主注册
+- `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
+- `register-host [--exe <path>] [--extension-id <id>]`：输出 Chrome/Edge Native Messaging 清单 JSON（无需核心服务运行即可执行）。
+
+---
+
+## 四、网站对话日志排障 SOP（给 AI 的诊断指南）
+
+所有与远端网站、CDN、媒体提取器的交互都独立保存在：
+`<log_dir>/site-dialogue/YYYY-MM-DD/<task_id>__<attempt_id>__<host>.jsonl`
+
+当任意下载失败或异常时，按以下固定顺序排查：
+1. 运行 `rustcatch-cli logs list --failed-only --json` 获取失败任务与对应 `log_file_rel`。
+2. 运行 `rustcatch-cli logs tail <task_id> --lines 80 --json` 或直接用文件读取工具查看该 `.jsonl` 文件。
+3. 关注关键字段：
+   - `event`：`http_request` / `redirect` / `http_response` / `range_reject` / `ytdlp_stdout` / `ytdlp_stderr` / `error`
+   - `status_code` + `resp_headers_redacted`：
+     - `401` / `403`：防盗链、Referer 缺失或登录态过期，提示用户在浏览器完成授权或重新抓取；
+     - `429` / `503`：限流，建议通过 `limit set --global-bps` 降速或等待 `Retry-After` 后 `task retry`；
+     - `range_reject` / `ResourceChanged`：断点期间远端 `ETag` 或文件长度已变化，不能续传旧 `.part`，需重建任务重下；
+     - `ToolUnavailable`：运行 `rustcatch-cli doctor --verify-components --json` 检查打包的 `yt-dlp/deno/ffmpeg` 是否齐全。
+
+---
+
+## 五、安全护栏
+
+1. **绝不主动删盘**：`task remove` 只删列表记录；仅当用户明确要求彻底删除磁盘文件时，才允许使用 `task delete-files <id> --confirm-delete-files`。
+2. **日志与导出零泄密**：`Cookie`、`Authorization`、`Proxy-Authorization`、URL 密码及 `?sig=`/`?token=` 等敏感参数均已在落盘前替换为 `REDACTED`。
+3. **不绕过反爬/验证**：遇到 CAPTCHA、DRM 或强登录墙如实汇报状态与 `logs tail` 证据，由用户亲自处理。

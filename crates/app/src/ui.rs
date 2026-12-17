@@ -1,5 +1,6 @@
 //! IDM Classic Light UI View-Model and egui/eframe Window Bindings (UI-01 .. UI-12).
 
+use crate::control_ipc::{ControlIpcServer, PendingIpcCall};
 use crate::runner::{
     DownloadEngineMode, StartRequest, WorkerEvent, WorkerHandle, select_download_engine,
     spawn_worker_with_config,
@@ -151,6 +152,13 @@ pub struct RustCatchDesktopApp {
     pub log_lines: Vec<LogLine>,
     pub state_store: Option<JsonWalStore>,
     pub log_store: Arc<SiteLogStore>,
+    pub default_max_connections: u8,
+    pub network_mode: String,
+    pub proxy_url: Option<String>,
+    pub default_download_dir: Option<String>,
+    pub ipc_rx: Option<Receiver<PendingIpcCall>>,
+    pub ipc_server: Option<ControlIpcServer>,
+    pub pending_shutdown: bool,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -185,18 +193,25 @@ impl Default for RustCatchDesktopApp {
             log_lines: Vec::new(),
             state_store: None,
             log_store,
+            default_max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
+            default_download_dir: None,
+            ipc_rx: None,
+            ipc_server: None,
+            pending_shutdown: false,
         }
     }
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
 
-fn safe_file_stem(raw: &str) -> String {
+pub(crate) fn safe_file_stem(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -250,7 +265,7 @@ pub fn task_matches_category(
     task.category == category
 }
 
-fn default_media_intent() -> MediaIntent {
+pub(crate) fn default_media_intent() -> MediaIntent {
     MediaIntent {
         version: 1,
         kind: MediaKind::VideoAudio,
@@ -311,6 +326,13 @@ impl RustCatchDesktopApp {
             log_lines: Vec::new(),
             state_store: Some(state_store.clone()),
             log_store: Arc::clone(&log_store),
+            default_max_connections: 8,
+            network_mode: "system".to_string(),
+            proxy_url: None,
+            default_download_dir: None,
+            ipc_rx: None,
+            ipc_server: None,
+            pending_shutdown: false,
         };
 
         match state_store.load() {
@@ -325,6 +347,12 @@ impl RustCatchDesktopApp {
                 );
                 app.add_url_history = persisted.add_url_history.clone();
                 app.close_to_tray = persisted.close_to_tray;
+                app.default_max_connections = persisted.default_max_connections.clamp(1, 16);
+                app.network_mode = persisted.network_mode.clone();
+                app.proxy_url = persisted.proxy_url.clone();
+                app.default_download_dir = persisted.default_download_dir.clone();
+                app.worker
+                    .set_global_rate_limit(persisted.global_rate_limit_bps);
                 if reconciled > 0 {
                     let _ = state_store.save(&persisted);
                     let msg = format!(
@@ -367,6 +395,11 @@ impl RustCatchDesktopApp {
             tombstones,
             add_url_history: self.add_url_history.clone(),
             close_to_tray: self.close_to_tray,
+            global_rate_limit_bps: self.worker.global_rate_limit(),
+            default_max_connections: self.default_max_connections,
+            network_mode: self.network_mode.clone(),
+            proxy_url: self.proxy_url.clone(),
+            default_download_dir: self.default_download_dir.clone(),
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -425,7 +458,7 @@ impl RustCatchDesktopApp {
             output_dir: task.output.directory_ref.clone(),
             media_intent: task.media_intent.clone(),
             engine_mode: DownloadEngineMode::Auto,
-            max_connections: 8,
+            max_connections: self.default_max_connections.clamp(1, 16),
         });
         self.push_log(LogLevel::Info, task_id, "已提交下载任务到后台 worker");
         true
