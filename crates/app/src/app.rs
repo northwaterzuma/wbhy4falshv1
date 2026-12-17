@@ -582,6 +582,7 @@ impl RustCatchDesktopApp {
             }
             UiDialog::TaskLog => {
                 let logs = self.log_lines.clone();
+                let dialogue_dir = self.log_store.site_dialogue_dir();
                 let mut clear = false;
                 let mut close = false;
                 egui::Window::new("任务日志 (Task Log)")
@@ -589,6 +590,7 @@ impl RustCatchDesktopApp {
                     .default_width(720.0)
                     .default_height(420.0)
                     .show(ctx, |ui| {
+                        ui.label(format!("网站对话日志目录: {}", dialogue_dir.display()));
                         ui.horizontal(|ui| {
                             if ui.button("清空日志").clicked() {
                                 clear = true;

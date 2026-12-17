@@ -1,13 +1,17 @@
 //! IDM Classic Light UI View-Model and egui/eframe Window Bindings (UI-01 .. UI-12).
 
-use crate::runner::{StartRequest, WorkerEvent, WorkerHandle, spawn_worker};
+use crate::runner::{StartRequest, WorkerEvent, WorkerHandle, spawn_worker_with_config};
+use crate::site_log::{LogRedactor, SiteLogConfig, SiteLogStore};
+use crate::store::{JsonWalStore, PersistedState, StateRepository, reconcile_recovered_state};
 use crate::task_coordinator::TaskCoordinator;
 use mdm_ipc::{
-    CallerOriginKind, CallerScope, CapabilityScope, CollisionPolicy, ControlOp, DirectoryPolicy,
-    MediaIntent, MediaKind, MediaPreset, OutputPolicy, ResponseStatus, SourceSpec, SubtitlePolicy,
-    TaskSnapshot, TaskState, sanitize_file_name,
+    CURRENT_SCHEMA_VERSION, CallerOriginKind, CallerScope, CapabilityScope, CollisionPolicy,
+    ControlOp, DirectoryPolicy, MediaIntent, MediaKind, MediaPreset, OutputPolicy, ResponseStatus,
+    SourceSpec, SubtitlePolicy, TaskSnapshot, TaskState, sanitize_file_name,
 };
 use mdm_tools::video::extract_youtube_identity;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -142,11 +146,17 @@ pub struct RustCatchDesktopApp {
     pub worker: WorkerHandle,
     pub worker_events: Receiver<WorkerEvent>,
     pub log_lines: Vec<LogLine>,
+    pub state_store: Option<JsonWalStore>,
+    pub log_store: Arc<SiteLogStore>,
 }
 
 impl Default for RustCatchDesktopApp {
     fn default() -> Self {
-        let (worker, worker_events) = spawn_worker();
+        let log_store = Arc::new(SiteLogStore::new(SiteLogConfig {
+            root_dir: std::env::temp_dir().join("rustcatch-test-logs"),
+            ..Default::default()
+        }));
+        let (worker, worker_events) = spawn_worker_with_config(Arc::clone(&log_store), 3);
         Self {
             coordinator: TaskCoordinator::new(),
             selected_category: "所有下载 (All Downloads)".to_string(),
@@ -170,6 +180,8 @@ impl Default for RustCatchDesktopApp {
             worker,
             worker_events,
             log_lines: Vec::new(),
+            state_store: None,
+            log_store,
         }
     }
 }
@@ -259,8 +271,114 @@ fn default_media_intent() -> MediaIntent {
 }
 
 impl RustCatchDesktopApp {
+    /// Production constructor enabling durable JSON+WAL state persistence,
+    /// crash reconciliation on startup, and dedicated site-dialogue logging.
+    pub fn new_persistent(data_dir: PathBuf, log_dir: PathBuf) -> Self {
+        let log_store = Arc::new(SiteLogStore::new(SiteLogConfig {
+            root_dir: log_dir,
+            ..Default::default()
+        }));
+        let _ = log_store.run_retention_cleanup();
+
+        let state_store = JsonWalStore::new(data_dir);
+        let (worker, worker_events) = spawn_worker_with_config(Arc::clone(&log_store), 3);
+
+        let mut app = Self {
+            coordinator: TaskCoordinator::new(),
+            selected_category: "所有下载 (All Downloads)".to_string(),
+            selected_task_ids: Vec::new(),
+            add_url_input: String::new(),
+            close_to_tray: true,
+            status_message: "就绪 (Ready) | 全局速度: 0 B/s".to_string(),
+            open_dialog: None,
+            pending_task_id: None,
+            pending_url: String::new(),
+            pending_file_name: String::new(),
+            pending_directory: String::new(),
+            pending_category: "视频 (Video)".to_string(),
+            pending_queue_id: "main".to_string(),
+            pending_media_id: None,
+            pending_start_now: true,
+            dialog_error: None,
+            queue_running: false,
+            add_url_history: Vec::new(),
+            last_task_id: None,
+            worker,
+            worker_events,
+            log_lines: Vec::new(),
+            state_store: Some(state_store.clone()),
+            log_store: Arc::clone(&log_store),
+        };
+
+        match state_store.load() {
+            Ok(Some(mut persisted)) => {
+                let reconciled = reconcile_recovered_state(&mut persisted);
+                app.coordinator.restore_persisted_fields(
+                    persisted.next_task_counter,
+                    persisted.next_attempt_counter,
+                    persisted.tasks.clone(),
+                    persisted.handoffs.clone(),
+                    persisted.tombstones.clone(),
+                );
+                app.add_url_history = persisted.add_url_history.clone();
+                app.close_to_tray = persisted.close_to_tray;
+                if reconciled > 0 {
+                    let _ = state_store.save(&persisted);
+                    let msg = format!(
+                        "已恢复 {} 个任务（其中 {} 个从上次中断转为暂停）",
+                        app.coordinator.tasks.len(),
+                        reconciled
+                    );
+                    log_store.append_daemon("info", "recovery", &msg);
+                    app.status_message = msg;
+                } else {
+                    let msg = format!("已加载 {} 个历史任务", app.coordinator.tasks.len());
+                    log_store.append_daemon("info", "startup", &msg);
+                }
+            }
+            Ok(None) => {
+                log_store.append_daemon("info", "startup", "Initialized fresh state store");
+            }
+            Err(err) => {
+                let msg = format!("状态恢复失败: {:?}: {}", err.code, err.message);
+                log_store.append_daemon("error", "startup", &msg);
+                app.status_message = msg;
+            }
+        }
+        app
+    }
+
+    pub fn persist_state(&mut self) {
+        let Some(ref store) = self.state_store else {
+            return;
+        };
+        let (next_task_counter, next_attempt_counter, tasks, handoffs, tombstones) =
+            self.coordinator.export_persisted_fields();
+        let state = PersistedState {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            saved_at_utc: chrono::Utc::now().to_rfc3339(),
+            next_task_counter,
+            next_attempt_counter,
+            tasks,
+            handoffs,
+            tombstones,
+            add_url_history: self.add_url_history.clone(),
+            close_to_tray: self.close_to_tray,
+        };
+        if let Err(err) = store.save(&state) {
+            let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
+            self.log_store.append_daemon("error", "persistence", &msg);
+            self.log_lines.push(LogLine {
+                time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                level: LogLevel::Error,
+                task_id: "store".to_string(),
+                message: msg,
+            });
+        }
+    }
+
     pub fn push_log(&mut self, level: LogLevel, task_id: &str, message: impl Into<String>) {
-        let message = message.into();
+        let message = LogRedactor::redact_free_text(&message.into());
         self.log_lines.push(LogLine {
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
             level,
@@ -351,13 +469,27 @@ impl RustCatchDesktopApp {
                     .coordinator
                     .apply_worker_event(&task_id, &attempt_id, bytes, true)
                 {
-                    Ok(_) => self.push_log(LogLevel::Info, &task_id, "下载完成"),
+                    Ok(_) => {
+                        self.push_log(LogLevel::Info, &task_id, "下载完成");
+                        self.persist_state();
+                    }
                     Err(error) => self.push_log(
                         LogLevel::Error,
                         &task_id,
                         format!("完成事件被拒绝: {}", error.message),
                     ),
                 }
+            }
+            WorkerEvent::Cancelled {
+                task_id,
+                attempt_id,
+            } => {
+                self.push_log(
+                    LogLevel::Info,
+                    &task_id,
+                    format!("后台进程树已终止 (attempt={})", attempt_id),
+                );
+                self.persist_state();
             }
             WorkerEvent::Failed {
                 task_id,
@@ -376,6 +508,7 @@ impl RustCatchDesktopApp {
                     );
                 }
                 self.push_log(LogLevel::Error, &task_id, message);
+                self.persist_state();
             }
         }
     }
@@ -489,6 +622,7 @@ impl RustCatchDesktopApp {
             task.revision += 1;
             self.status_message = format!("下载信息已保存: {}", task_id);
             self.open_dialog = None;
+            self.persist_state();
             return true;
         }
 
@@ -579,6 +713,7 @@ impl RustCatchDesktopApp {
                 format!("任务已加入队列: {} | {}", task_id, self.pending_file_name);
         }
         self.open_dialog = None;
+        self.persist_state();
         true
     }
 
@@ -635,10 +770,15 @@ impl RustCatchDesktopApp {
                 .control_task(&caller, &request_id, &id, rev, op, now);
             if response.status != ResponseStatus::Error {
                 changed += 1;
-                if op == ControlOp::Resume {
+                if op == ControlOp::Resume || op == ControlOp::Retry {
                     self.start_task_worker(&id);
+                } else if matches!(op, ControlOp::Pause | ControlOp::Cancel) {
+                    self.worker.cancel(&id);
                 }
             }
+        }
+        if changed > 0 {
+            self.persist_state();
         }
         self.status_message = format!("{}: {} 个任务状态已更新", label, changed);
     }
@@ -680,10 +820,15 @@ impl RustCatchDesktopApp {
                 changed += 1;
                 if running {
                     self.start_task_worker(&id);
+                } else {
+                    self.worker.cancel(&id);
                 }
             }
         }
         self.queue_running = running;
+        if changed > 0 {
+            self.persist_state();
+        }
         self.status_message = format!(
             "{}: {} 个任务状态已更新",
             if running {
@@ -701,6 +846,7 @@ impl RustCatchDesktopApp {
         let ids = self.selected_task_ids.clone();
         let mut removed = 0usize;
         for id in ids {
+            self.worker.cancel(&id);
             if let Some(rec) = self.coordinator.tasks.get(&id) {
                 let rev = rec.revision;
                 if shift_delete_files {
@@ -742,6 +888,9 @@ impl RustCatchDesktopApp {
             self.last_task_id = None;
         }
         self.status_message = format!("已移除 {} 条任务记录（未删除下载文件）", removed);
+        if removed > 0 {
+            self.persist_state();
+        }
     }
 
     pub fn apply_action(&mut self, action: AppAction) {

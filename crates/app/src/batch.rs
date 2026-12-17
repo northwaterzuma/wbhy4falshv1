@@ -80,7 +80,7 @@ pub fn export_redacted_tasks(tasks: &[TaskRecord]) -> ExportedTaskBundle {
         .collect();
     ExportedTaskBundle {
         schema_version: mdm_ipc::CURRENT_SCHEMA_VERSION,
-        exported_at_utc: "2026-11-16T08:00:00Z".to_string(),
+        exported_at_utc: chrono::Utc::now().to_rfc3339(),
         tasks: sanitized,
     }
 }

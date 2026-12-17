@@ -125,7 +125,7 @@ impl TaskRecord {
             retry_count: 0,
             max_retries: 3,
             not_before_epoch_ms: None,
-            created_at_utc: "2026-11-16T08:00:00Z".to_string(),
+            created_at_utc: chrono::Utc::now().to_rfc3339(),
             error_code: None,
             owned_artifact_paths: Vec::new(),
         }

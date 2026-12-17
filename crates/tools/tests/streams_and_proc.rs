@@ -2,6 +2,9 @@
 //! Covers TEST-05B (manifest safety) and TEST-06/12A (no shell, locked paths).
 
 use mdm_ipc::ErrorCode;
+use mdm_tools::components::{
+    ComponentEntry, ComponentLockManifest, ComponentVerificationCache, hash_file_streaming,
+};
 use mdm_tools::proc::build_ytdlp_command;
 use mdm_tools::streams::DrmStatus;
 use mdm_tools::streams::{parse_dash_manifest, parse_hls_manifest, resolve_and_validate_media_uri};
@@ -201,4 +204,62 @@ fn test_non_visitor_redirects_are_ignored() {
         ),
         None
     );
+}
+
+#[test]
+fn test_component_verification_cache_avoids_redundant_hashing_and_detects_tamper() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rustcatch-comp-cache-{}-{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tool_path = dir.join("tool.bin");
+    std::fs::write(&tool_path, b"initial-component-bytes").unwrap();
+    let expected_sha = hash_file_streaming(&tool_path).unwrap();
+
+    let manifest = ComponentLockManifest {
+        schema_version: 1,
+        project: "RustCatch".to_string(),
+        component_set_id: Some("test-set-v1".to_string()),
+        status: "resolved_verified".to_string(),
+        platform_triple: "test".to_string(),
+        components: vec![ComponentEntry {
+            id: "yt-dlp".to_string(),
+            role: "extract".to_string(),
+            version: Some("1.0.0".to_string()),
+            sha256: Some(expected_sha),
+            relative_executable: Some("tool.bin".to_string()),
+            compatibility_verified: true,
+            status: "verified".to_string(),
+        }],
+    };
+
+    let cache = ComponentVerificationCache::new();
+    assert_eq!(
+        manifest.verify_ready_for_execution_cached(&dir, &cache).unwrap(),
+        "test-set-v1"
+    );
+    assert_eq!(cache.hash_computations(), 1);
+
+    // Second check with unchanged metadata hits cache with zero extra hashing.
+    assert_eq!(
+        manifest.verify_ready_for_execution_cached(&dir, &cache).unwrap(),
+        "test-set-v1"
+    );
+    assert_eq!(cache.hash_computations(), 1);
+
+    // Tamper with content and length -> cache invalidates and SHA-256 mismatch is caught.
+    std::fs::write(&tool_path, b"tampered-component-bytes-longer").unwrap();
+    let err = manifest
+        .verify_ready_for_execution_cached(&dir, &cache)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ToolUnavailable);
+    assert_eq!(cache.hash_computations(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

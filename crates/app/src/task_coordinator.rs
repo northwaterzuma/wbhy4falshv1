@@ -845,4 +845,63 @@ impl TaskCoordinator {
         task.not_before_epoch_ms = error.retry_after_ms.map(|ms| now_epoch_ms.saturating_add(ms));
         Ok(task.revision)
     }
+
+    /// Exports coordinator state fields for durable snapshot persistence.
+    /// Ephemeral `ContextRecord` entries are intentionally excluded so secrets never touch disk.
+    pub fn export_persisted_fields(
+        &self,
+    ) -> (
+        u64,
+        u64,
+        BTreeMap<String, TaskRecord>,
+        Vec<HandoffRecord>,
+        Vec<(String, String, u64)>,
+    ) {
+        let handoffs = self.handoffs_by_idem.values().cloned().collect();
+        let tombstones = self
+            .tombstones
+            .iter()
+            .map(|((caller, idem), ts)| (caller.clone(), idem.clone(), *ts))
+            .collect();
+        (
+            self.next_task_counter,
+            self.next_attempt_counter,
+            self.tasks.clone(),
+            handoffs,
+            tombstones,
+        )
+    }
+
+    /// Restores coordinator state from a reconciled persisted snapshot.
+    /// Rebuilds lookup indices while keeping `contexts` empty.
+    pub fn restore_persisted_fields(
+        &mut self,
+        next_task: u64,
+        next_attempt: u64,
+        tasks: BTreeMap<String, TaskRecord>,
+        handoffs: Vec<HandoffRecord>,
+        tombstones: Vec<(String, String, u64)>,
+    ) {
+        self.next_task_counter = next_task.max(1);
+        self.next_attempt_counter = next_attempt.max(1);
+        self.tasks = tasks;
+        self.handoffs_by_idem.clear();
+        for h in handoffs {
+            self.handoffs_by_idem
+                .insert((h.caller_key.clone(), h.idempotency_key.clone()), h);
+        }
+        self.task_by_idem.clear();
+        for task in self.tasks.values() {
+            self.task_by_idem.insert(
+                (task.caller_key.clone(), task.idempotency_key.clone()),
+                (task.task_id.clone(), task.creation_digest.clone()),
+            );
+        }
+        self.tombstones.clear();
+        for (caller, idem, ts) in tombstones {
+            self.tombstones.insert((caller, idem), ts);
+        }
+        self.op_dedup.clear();
+        self.contexts.clear();
+    }
 }

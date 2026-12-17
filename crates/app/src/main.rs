@@ -13,7 +13,10 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| {
             mdm_app::fonts::install_chinese_font(&cc.egui_ctx);
-            Ok(Box::new(RustCatchDesktopApp::default()))
+            Ok(Box::new(RustCatchDesktopApp::new_persistent(
+                mdm_app::default_data_directory(),
+                mdm_app::default_log_directory(),
+            )))
         }),
     )
 }

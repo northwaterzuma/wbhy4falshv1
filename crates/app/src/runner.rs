@@ -1,14 +1,20 @@
-//! Background media worker. The egui thread never spawns or waits on processes.
+//! Background media worker pool with bounded concurrency, cross-platform process-tree cancellation,
+//! cached component verification, and redacted site-dialogue JSONL logging.
 
+use crate::process_tree::{ChildWaitOutcome, ManagedChild};
+use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
 use mdm_tools::{
-    ComponentLockManifest, build_ytdlp_command, classify_ytdlp_stderr,
+    ComponentLockManifest, ComponentVerificationCache, build_ytdlp_command, classify_ytdlp_stderr,
     extract_weibo_visitor_target,
 };
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 const COMPONENT_LOCK_JSON: &str = include_str!("../../../COMPONENT_LOCK.json");
@@ -38,6 +44,10 @@ pub enum WorkerEvent {
         task_id: String,
         attempt_id: String,
     },
+    Cancelled {
+        task_id: String,
+        attempt_id: String,
+    },
     Failed {
         task_id: String,
         attempt_id: String,
@@ -45,32 +55,134 @@ pub enum WorkerEvent {
     },
 }
 
+struct ActiveTaskControl {
+    attempt_id: String,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct DispatcherState {
+    pending: VecDeque<(StartRequest, Arc<AtomicBool>)>,
+    running: HashMap<String, ActiveTaskControl>,
+    shutdown: bool,
+}
+
 #[derive(Clone)]
 pub struct WorkerHandle {
-    start_tx: Sender<StartRequest>,
+    state: Arc<(Mutex<DispatcherState>, Condvar)>,
+    event_tx: Sender<WorkerEvent>,
 }
 
 impl WorkerHandle {
     pub fn start(&self, request: StartRequest) {
-        let _ = self.start_tx.send(request);
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        // Replace any stale queued request for the same task_id
+        guard.pending.retain(|(r, _)| r.task_id != request.task_id);
+        guard
+            .pending
+            .push_back((request, Arc::new(AtomicBool::new(false))));
+        cvar.notify_one();
+    }
+
+    /// Cancels an active or queued task attempt.
+    /// Running tasks have their entire child process tree terminated within <= 500ms.
+    pub fn cancel(&self, task_id: &str) -> bool {
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        if let Some(ctrl) = guard.running.get(task_id) {
+            ctrl.cancel_flag.store(true, Ordering::Release);
+            return true;
+        }
+        if let Some(pos) = guard.pending.iter().position(|(r, _)| r.task_id == task_id) {
+            let (req, flag) = guard.pending.remove(pos).unwrap();
+            flag.store(true, Ordering::Release);
+            let _ = self.event_tx.send(WorkerEvent::Cancelled {
+                task_id: req.task_id,
+                attempt_id: req.attempt_id,
+            });
+            return true;
+        }
+        false
     }
 }
 
 pub fn spawn_worker() -> (WorkerHandle, Receiver<WorkerEvent>) {
-    let (start_tx, start_rx) = mpsc::channel::<StartRequest>();
+    let log_store = Arc::new(SiteLogStore::new(SiteLogConfig {
+        root_dir: std::env::temp_dir().join("rustcatch-default-logs"),
+        ..Default::default()
+    }));
+    spawn_worker_with_config(log_store, 3)
+}
+
+pub fn spawn_worker_with_config(
+    log_store: Arc<SiteLogStore>,
+    max_concurrent: usize,
+) -> (WorkerHandle, Receiver<WorkerEvent>) {
+    let concurrency = max_concurrent.clamp(1, 8);
     let (event_tx, event_rx) = mpsc::channel::<WorkerEvent>();
-    thread::spawn(move || {
-        while let Ok(request) = start_rx.recv() {
-            handle_request(request, &event_tx);
-        }
-    });
-    (WorkerHandle { start_tx }, event_rx)
+    let state = Arc::new((
+        Mutex::new(DispatcherState {
+            pending: VecDeque::new(),
+            running: HashMap::new(),
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
+    let cache = Arc::new(ComponentVerificationCache::new());
+
+    for _ in 0..concurrency {
+        let worker_state = Arc::clone(&state);
+        let worker_tx = event_tx.clone();
+        let worker_logs = Arc::clone(&log_store);
+        let worker_cache = Arc::clone(&cache);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            loop {
+                let (request, cancel_flag) = {
+                    let mut guard = lock.lock().unwrap();
+                    while guard.pending.is_empty() && !guard.shutdown {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    let (req, flag) = guard.pending.pop_front().unwrap();
+                    guard.running.insert(
+                        req.task_id.clone(),
+                        ActiveTaskControl {
+                            attempt_id: req.attempt_id.clone(),
+                            cancel_flag: Arc::clone(&flag),
+                        },
+                    );
+                    (req, flag)
+                };
+
+                handle_request(
+                    request.clone(),
+                    &worker_tx,
+                    &worker_logs,
+                    &worker_cache,
+                    &cancel_flag,
+                );
+
+                let mut guard = lock.lock().unwrap();
+                if let Some(ctrl) = guard.running.get(&request.task_id) {
+                    if ctrl.attempt_id == request.attempt_id {
+                        guard.running.remove(&request.task_id);
+                    }
+                }
+            }
+        });
+    }
+
+    (WorkerHandle { state, event_tx }, event_rx)
 }
 
 fn log(event_tx: &Sender<WorkerEvent>, task_id: &str, message: impl Into<String>) {
+    let redacted = LogRedactor::redact_free_text(&message.into());
     let _ = event_tx.send(WorkerEvent::Log {
         task_id: task_id.to_string(),
-        message: message.into(),
+        message: redacted,
     });
 }
 
@@ -240,7 +352,45 @@ fn parse_downloaded_bytes(line: &str) -> Option<u64> {
     None
 }
 
-fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
+enum RunOnceOutcome {
+    Finished {
+        success: bool,
+        stderr: String,
+        stdout_lines: Vec<String>,
+    },
+    Cancelled,
+}
+
+fn handle_request(
+    request: StartRequest,
+    event_tx: &Sender<WorkerEvent>,
+    log_store: &Arc<SiteLogStore>,
+    cache: &Arc<ComponentVerificationCache>,
+    cancel_flag: &Arc<AtomicBool>,
+) {
+    let dialogue = Arc::new(log_store.open_attempt(
+        &request.task_id,
+        &request.attempt_id,
+        &request.page_url,
+        "ytdlp",
+    ));
+    dialogue.record(
+        "attempt_started",
+        SiteDialogueDetails {
+            hint_for_ai: Some("Worker picked up task attempt".to_string()),
+            ..Default::default()
+        },
+    );
+
+    if cancel_flag.load(Ordering::Acquire) {
+        dialogue.finish("cancelled", Some("Cancelled"), Some("Cancelled before launch"));
+        let _ = event_tx.send(WorkerEvent::Cancelled {
+            task_id: request.task_id,
+            attempt_id: request.attempt_id,
+        });
+        return;
+    }
+
     log(
         event_tx,
         &request.task_id,
@@ -254,18 +404,24 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
     let manifest = match load_manifest(&root) {
         Ok(manifest) => manifest,
         Err(error) => {
+            dialogue.finish(
+                "failed",
+                Some("InternalError"),
+                Some(&error.message),
+            );
             log(event_tx, &request.task_id, error.message.clone());
             fail(event_tx, &request.task_id, &request.attempt_id, error);
             return;
         }
     };
-    let component_set_id = match manifest.verify_ready_for_execution(&root) {
+    let component_set_id = match manifest.verify_ready_for_execution_cached(&root, cache) {
         Ok(set_id) => set_id,
         Err(error) => {
             let message = format!(
                 "组件闸门拒绝执行：{}。COMPONENT_LOCK 必须先解析并核验 yt-dlp/EJS/Deno/FFmpeg；当前包未内置已验证组件。",
                 error.message
             );
+            dialogue.finish("failed", Some("ToolUnavailable"), Some(&message));
             log(event_tx, &request.task_id, &message);
             fail(
                 event_tx,
@@ -296,6 +452,7 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
                 retryable: false,
                 retry_after_ms: None,
             };
+            dialogue.finish("failed", Some("ToolUnavailable"), Some(&error.message));
             fail(event_tx, &request.task_id, &request.attempt_id, error);
             return;
         }
@@ -314,6 +471,7 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
             retryable: false,
             retry_after_ms: None,
         };
+        dialogue.finish("failed", Some("InternalError"), Some(&detail.message));
         log(event_tx, &request.task_id, detail.message.clone());
         fail(event_tx, &request.task_id, &request.attempt_id, detail);
         return;
@@ -323,20 +481,15 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
         &request.task_id,
         format!("下载目录: {}", out_dir.display()),
     );
-    // Run yt-dlp with a controlled argv. Returns (success, stderr, all stdout lines).
-    // stdout lines are retained so a Weibo visitor-gate redirect can be recovered
-    // on failure and the real media page retried once.
-    let run_once = |page_url: &str,
-                    event_tx: &Sender<WorkerEvent>,
-                    request: &StartRequest|
-     -> Result<(bool, String, Vec<String>), ErrorDetail> {
+
+    let run_once = |page_url: &str| -> Result<RunOnceOutcome, ErrorDetail> {
         let spec = build_ytdlp_command(
             &ytdlp_bin,
             ffmpeg_bin.parent().unwrap_or(&root),
             &deno_bin,
             "",
             format_expr(request.media_intent.as_ref()),
-            &output_template(request, &out_dir),
+            &output_template(&request, &out_dir),
             page_url,
             4,
         )?;
@@ -347,6 +500,14 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
                 "执行命令: {}（argv 由受控构造器生成，不经 shell）",
                 spec.executable
             ),
+        );
+        dialogue.record(
+            "process_spawn",
+            SiteDialogueDetails {
+                url: Some(page_url.to_string()),
+                hint_for_ai: Some("Spawning controlled yt-dlp inside process tree guard".to_string()),
+                ..Default::default()
+            },
         );
 
         let mut command = Command::new(&spec.executable);
@@ -360,67 +521,125 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
         command.envs(spec.clean_env.clone());
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-        let mut child = command.spawn().map_err(|error| ErrorDetail {
+        let mut child = ManagedChild::spawn(&mut command).map_err(|error| ErrorDetail {
             code: ErrorCode::ToolUnavailable,
             message: format!("yt-dlp 启动失败: {}", error),
             retryable: false,
             retry_after_ms: None,
         })?;
-        let stdout = child.stdout.take().expect("stdout piped");
-        let stderr = child.stderr.take().expect("stderr piped");
+        let stdout = child.take_stdout().expect("stdout piped");
+        let stderr = child.take_stderr().expect("stderr piped");
+
+        let dialogue_err = Arc::clone(&dialogue);
         let stderr_thread = thread::spawn(move || {
-            BufReader::new(stderr)
-                .lines()
-                .filter_map(Result::ok)
-                .collect::<Vec<_>>()
-                .join("\n")
+            let mut collected = Vec::new();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                dialogue_err.record(
+                    "ytdlp_stderr",
+                    SiteDialogueDetails {
+                        body_preview: Some(line.clone()),
+                        ..Default::default()
+                    },
+                );
+                collected.push(line);
+            }
+            collected.join("\n")
         });
 
-        let mut stdout_lines = Vec::new();
-        for line_result in BufReader::new(stdout).lines() {
-            let line = match line_result {
-                Ok(line) => line,
-                Err(error) => {
+        let stdout_tx = event_tx.clone();
+        let stdout_task_id = request.task_id.clone();
+        let stdout_attempt_id = request.attempt_id.clone();
+        let dialogue_out = Arc::clone(&dialogue);
+        let stdout_thread = thread::spawn(move || {
+            let mut stdout_lines = Vec::new();
+            for line_result in BufReader::new(stdout).lines() {
+                let line = match line_result {
+                    Ok(line) => line,
+                    Err(error) => {
+                        log(
+                            &stdout_tx,
+                            &stdout_task_id,
+                            format!("读取 stdout 失败: {}", error),
+                        );
+                        break;
+                    }
+                };
+                dialogue_out.record(
+                    "ytdlp_stdout",
+                    SiteDialogueDetails {
+                        body_preview: Some(line.clone()),
+                        ..Default::default()
+                    },
+                );
+                log(&stdout_tx, &stdout_task_id, line.clone());
+                if let Some(bytes) = parse_downloaded_bytes(&line) {
+                    let _ = stdout_tx.send(WorkerEvent::Progress {
+                        task_id: stdout_task_id.clone(),
+                        attempt_id: stdout_attempt_id.clone(),
+                        bytes,
+                    });
+                }
+                stdout_lines.push(line);
+            }
+            stdout_lines
+        });
+
+        let wait_res = child
+            .wait_with_cancel(cancel_flag)
+            .map_err(|error| ErrorDetail {
+                code: ErrorCode::InternalError,
+                message: format!("等待 yt-dlp 失败: {}", error),
+                retryable: false,
+                retry_after_ms: None,
+            })?;
+
+        let stdout_lines = stdout_thread.join().unwrap_or_default();
+        let stderr_text = stderr_thread.join().unwrap_or_default();
+
+        match wait_res {
+            ChildWaitOutcome::Cancelled => Ok(RunOnceOutcome::Cancelled),
+            ChildWaitOutcome::Exited(status) => {
+                if !stderr_text.trim().is_empty() {
                     log(
                         event_tx,
                         &request.task_id,
-                        format!("读取 stdout 失败: {}", error),
+                        format!("yt-dlp stderr: {}", stderr_text),
                     );
-                    break;
                 }
-            };
-            log(event_tx, &request.task_id, line.clone());
-            if let Some(bytes) = parse_downloaded_bytes(&line) {
-                let _ = event_tx.send(WorkerEvent::Progress {
-                    task_id: request.task_id.clone(),
-                    attempt_id: request.attempt_id.clone(),
-                    bytes,
-                });
+                Ok(RunOnceOutcome::Finished {
+                    success: status.success(),
+                    stderr: stderr_text,
+                    stdout_lines,
+                })
             }
-            stdout_lines.push(line);
         }
-
-        let status = child.wait().map_err(|error| ErrorDetail {
-            code: ErrorCode::InternalError,
-            message: format!("等待 yt-dlp 失败: {}", error),
-            retryable: false,
-            retry_after_ms: None,
-        })?;
-        let stderr_text = stderr_thread.join().unwrap_or_default();
-        if !stderr_text.trim().is_empty() {
-            log(
-                event_tx,
-                &request.task_id,
-                format!("yt-dlp stderr: {}", stderr_text),
-            );
-        }
-        Ok((status.success(), stderr_text, stdout_lines))
     };
 
     let mut current_url = request.page_url.clone();
-    let (success, stderr_text) = match run_once(&current_url, event_tx, &request) {
-        Ok((true, stderr, _)) => (true, stderr),
-        Ok((false, stderr, stdout_lines)) => {
+    let (success, stderr_text) = match run_once(&current_url) {
+        Ok(RunOnceOutcome::Cancelled) => {
+            dialogue.finish(
+                "cancelled",
+                Some("Cancelled"),
+                Some("Process tree killed cleanly"),
+            );
+            log(event_tx, &request.task_id, "任务已停止，子进程树已清理");
+            let _ = event_tx.send(WorkerEvent::Cancelled {
+                task_id: request.task_id,
+                attempt_id: request.attempt_id,
+            });
+            return;
+        }
+        Ok(RunOnceOutcome::Finished {
+            success: true,
+            stderr,
+            ..
+        }) => (true, stderr),
+        Ok(RunOnceOutcome::Finished {
+            success: false,
+            stderr,
+            stdout_lines,
+        }) => {
             let recovered = stdout_lines
                 .iter()
                 .find_map(|line| extract_weibo_visitor_target(line));
@@ -433,10 +652,39 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
                         real_url
                     ),
                 );
+                dialogue.record(
+                    "redirect",
+                    SiteDialogueDetails {
+                        url: Some(real_url.clone()),
+                        hint_for_ai: Some("Recovered real Weibo URL from visitor gate".to_string()),
+                        ..Default::default()
+                    },
+                );
                 current_url = real_url;
-                match run_once(&current_url, event_tx, &request) {
-                    Ok((ok, err, _)) => (ok, err),
+                match run_once(&current_url) {
+                    Ok(RunOnceOutcome::Cancelled) => {
+                        dialogue.finish(
+                            "cancelled",
+                            Some("Cancelled"),
+                            Some("Cancelled during redirect retry"),
+                        );
+                        let _ = event_tx.send(WorkerEvent::Cancelled {
+                            task_id: request.task_id,
+                            attempt_id: request.attempt_id,
+                        });
+                        return;
+                    }
+                    Ok(RunOnceOutcome::Finished {
+                        success: ok,
+                        stderr: err,
+                        ..
+                    }) => (ok, err),
                     Err(error) => {
+                        dialogue.finish(
+                            "failed",
+                            Some(&format!("{:?}", error.code)),
+                            Some(&error.message),
+                        );
                         fail(event_tx, &request.task_id, &request.attempt_id, error);
                         return;
                     }
@@ -453,11 +701,21 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
                 } else {
                     error
                 };
+                dialogue.finish(
+                    "failed",
+                    Some(&format!("{:?}", error.code)),
+                    Some(&error.message),
+                );
                 fail(event_tx, &request.task_id, &request.attempt_id, error);
                 return;
             }
         }
         Err(error) => {
+            dialogue.finish(
+                "failed",
+                Some(&format!("{:?}", error.code)),
+                Some(&error.message),
+            );
             fail(event_tx, &request.task_id, &request.attempt_id, error);
             return;
         }
@@ -465,13 +723,32 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
 
     if success {
         match finalize_output(&out_dir, &request.file_name_hint, &ffprobe_bin) {
-            Ok(summary) => log(event_tx, &request.task_id, summary),
-            Err(error) => log(
-                event_tx,
-                &request.task_id,
-                format!("成品校验提示: {}", error),
-            ),
+            Ok(summary) => {
+                dialogue.record(
+                    "finalize",
+                    SiteDialogueDetails {
+                        hint_for_ai: Some(summary.clone()),
+                        ..Default::default()
+                    },
+                );
+                log(event_tx, &request.task_id, summary);
+            }
+            Err(error) => {
+                dialogue.record(
+                    "finalize_warning",
+                    SiteDialogueDetails {
+                        hint_for_ai: Some(error.clone()),
+                        ..Default::default()
+                    },
+                );
+                log(
+                    event_tx,
+                    &request.task_id,
+                    format!("成品校验提示: {}", error),
+                );
+            }
         }
+        dialogue.finish("completed", None, Some("Download completed"));
         let _ = event_tx.send(WorkerEvent::Completed {
             task_id: request.task_id.clone(),
             attempt_id: request.attempt_id.clone(),
@@ -488,6 +765,11 @@ fn handle_request(request: StartRequest, event_tx: &Sender<WorkerEvent>) {
         } else {
             error
         };
+        dialogue.finish(
+            "failed",
+            Some(&format!("{:?}", error.code)),
+            Some(&error.message),
+        );
         fail(event_tx, &request.task_id, &request.attempt_id, error);
     }
 }
