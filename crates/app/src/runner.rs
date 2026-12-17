@@ -7,8 +7,9 @@
 use crate::process_tree::{ChildWaitOutcome, ManagedChild};
 use crate::site_log::{LogRedactor, SiteDialogueDetails, SiteLogConfig, SiteLogStore};
 use mdm_engine::{
-    NetworkTestResult, SharedRateLimiter, TransferConfig, ZipExtractResult, ZipPreviewResult,
-    execute_http_download, extract_remote_zip_entry, fetch_remote_zip_preview,
+    GrabberRequest, GrabberRunSummary, NetworkTestResult, PeriodicSyncOutcome, PeriodicSyncRequest,
+    SharedRateLimiter, TransferConfig, ZipExtractResult, ZipPreviewResult, execute_http_download,
+    execute_periodic_sync, execute_site_grab, extract_remote_zip_entry, fetch_remote_zip_preview,
     normalize_network_mode, redact_proxy_url, test_network_connectivity,
 };
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
@@ -323,6 +324,52 @@ impl WorkerHandle {
                 timeout_ms,
             )
             .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_site_grab_blocking(
+        &self,
+        req: GrabberRequest,
+    ) -> Result<GrabberRunSummary, ErrorDetail> {
+        self.tokio_rt.block_on(execute_site_grab(req))
+    }
+
+    pub fn spawn_site_grab(
+        &self,
+        req: GrabberRequest,
+    ) -> Receiver<Result<GrabberRunSummary, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = execute_site_grab(req).await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn run_periodic_sync_blocking(
+        &self,
+        req: PeriodicSyncRequest,
+    ) -> Result<PeriodicSyncOutcome, ErrorDetail> {
+        self.tokio_rt.block_on(execute_periodic_sync(req))
+    }
+
+    pub fn spawn_periodic_sync(
+        &self,
+        req: PeriodicSyncRequest,
+    ) -> Receiver<Result<PeriodicSyncOutcome, ErrorDetail>> {
+        let (tx, rx) = mpsc::channel();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        self.tokio_rt.spawn(async move {
+            let res = execute_periodic_sync(req).await;
             let _ = tx.send(res);
             if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
                 cb();

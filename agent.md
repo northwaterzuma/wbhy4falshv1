@@ -93,7 +93,7 @@
 ### 8. `ui` —— 实时界面联动（当 GUI 运行时即时生效）
 - `ui status`：查看当前选中的分类、打开的弹窗、状态栏摘要与托盘隐藏状态（`hidden_to_tray`）。
 - `ui select-category <category>`：切换主窗口分类过滤（如 `"已完成 (Finished)"`）。
-- `ui open-dialog <add|info|options|scheduler|zip|log|about>`：唤起对应界面弹窗。
+- `ui open-dialog <add|info|options|scheduler|grabber|zip|log|about>`：唤起对应界面弹窗。
 - `ui close-dialog`：关闭当前弹窗。
 - `ui show`：从托盘显示并恢复主窗口焦点。
 - `ui hide`：将主窗口隐藏到系统托盘后台常驻。
@@ -107,17 +107,27 @@
 - `completion set [--notify-desktop <true|false>] [--open-folder <true|false>] [--shutdown-on-complete <true|false>] [--shutdown-countdown <secs>=30..86400]`：修改并持久化完成后动作（队列无失败全完成且开启自动关机时进入 ≥30 秒倒计时）。
 - `completion cancel-shutdown`：立即中断进行中的自动关机倒计时。
 
-### 11. `logs` —— 独立网站对话日志排障与清理
+### 11. `grabber` —— 静态 HTML 站点抓取与离线链接重写
+- `grabber run <url> [--out-dir <dir>] [--depth <0..5>] [--max-pages <1..500>] [--extensions <csv>] [--same-site <true|false>] [--rewrite-offline <true|false>] [--allow-lan] [--mode <system|manual|direct>] [--proxy <url>] [--timeout-ms <N>]`：执行有界 BFS 静态 HTML 抓取（不执行页面 JS，永久阻断 `169.254.*`/`file://` SSRF）。
+- `grabber history`：查询历史站点抓取摘要记录。
+
+### 12. `sync` —— 周期同步订阅与非破坏冲突备份
+- `sync add <url> --target <path> [--interval-min <N>]`：注册周期同步条目。
+- `sync list`：查看全部周期同步订阅及上次 ETag/SHA-256 状态。
+- `sync run <sync_id> [--mode <system|manual|direct>] [--proxy <url>] [--timeout-ms <N>]`：立即执行同步（未变更跳过；远端 404/410 保留本地；本地被修改先备份 `.conflict.bak` 绝不静默覆盖；正常更新备份 `.prev.bak`）。
+- `sync remove <sync_id>`：移除订阅记录（绝不删除本地磁盘文件）。
+
+### 13. `logs` —— 独立网站对话日志排障与清理
 - `logs list [--task <id>] [--host <domain>] [--failed-only] [--limit <N>]`：检索 `<log_dir>/index.jsonl`。
 - `logs tail <task_id> [--lines <N>]`：读取指定任务最新 `site-dialogue` JSONL 事件。
 - `logs path [--task <id>]`：返回日志根目录、`site-dialogue` 目录及任务日志绝对路径。
 - `logs cleanup`：执行 14 天 / 200 MiB 日志保留策略清理并生成 `retention.json`。
 
-### 12. `daemon` —— 后台核心服务控制
+### 14. `daemon` —— 后台核心服务控制
 - `daemon status`：查询核心服务 PID、任务数与队列状态。
 - `daemon stop`：保存状态并优雅退出后台核心服务（删除 `control.endpoint.json`）。
 
-### 13. `doctor` & `register-host` —— 诊断与浏览器宿主注册
+### 15. `doctor` & `register-host` —— 诊断与浏览器宿主注册
 - `doctor [--verify-components]`：检查组件锁 `COMPONENT_LOCK.json`、数据/日志目录与服务健康状态（加 `--verify-components` 触发流式 SHA-256 核验）。
 - `register-host [--exe <path>] [--extension-id <id>] [--manifest-out <path>] [--browser <all|chrome|edge>] [--install | --uninstall]`：输出或安装 Chrome/Edge Native Messaging 清单及 Windows `HKCU` 注册表项（无需核心服务运行即可执行）。
 

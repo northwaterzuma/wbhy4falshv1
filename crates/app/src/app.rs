@@ -94,6 +94,9 @@ impl eframe::App for RustCatchDesktopApp {
                     if ui.button("远程 ZIP 预览...").clicked() {
                         action = Some(AppAction::OpenZipPreview);
                     }
+                    if ui.button("站点抓取 (Site Grabber)...").clicked() {
+                        action = Some(AppAction::OpenGrabber);
+                    }
                     ui.separator();
                     if ui.button("开始队列").clicked() {
                         action = Some(AppAction::StartQueue);
@@ -802,11 +805,20 @@ impl RustCatchDesktopApp {
                         )
                     })
                     .collect();
+                let sync_rows: Vec<_> = self.sync_subscriptions.values().cloned().collect();
+                let mut sync_url = self.sync_url_input.clone();
+                let mut sync_target = self.sync_target_input.clone();
+                let mut sync_interval = self.sync_interval_input.clone();
+                let sync_running = self.sync_in_flight;
+                let sync_status = self.sync_status.clone();
                 let mut start = false;
                 let mut stop = false;
-                egui::Window::new("计划任务 / 队列")
+                let mut add_sync = false;
+                let mut run_sync_id: Option<String> = None;
+                let mut remove_sync_id: Option<String> = None;
+                egui::Window::new("计划任务 / 队列与周期同步")
                     .open(&mut keep_open)
-                    .default_width(520.0)
+                    .default_width(580.0)
                     .show(ctx, |ui| {
                         ui.label(format!("当前队列状态: {}", queue_status));
                         ui.horizontal(|ui| {
@@ -819,34 +831,215 @@ impl RustCatchDesktopApp {
                         });
                         ui.separator();
                         egui::ScrollArea::vertical()
-                            .max_height(240.0)
+                            .id_salt("queue_tasks_scroll")
+                            .max_height(150.0)
                             .show(ui, |ui| {
                                 for row in task_rows {
                                     ui.label(row);
                                 }
                             });
+                        ui.separator();
+                        ui.heading("周期同步 (Periodic Sync)");
+                        ui.horizontal(|ui| {
+                            ui.label("远端 URL");
+                            ui.add(egui::TextEdit::singleline(&mut sync_url).desired_width(250.0));
+                            ui.label("间隔(分)");
+                            ui.add(egui::TextEdit::singleline(&mut sync_interval).desired_width(45.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("本地路径");
+                            ui.add(egui::TextEdit::singleline(&mut sync_target).desired_width(310.0));
+                            if ui.button("添加同步项").clicked() {
+                                add_sync = true;
+                            }
+                        });
+                        if let Some((ok, ref msg)) = sync_status {
+                            let color = if ok {
+                                egui::Color32::from_rgb(35, 130, 55)
+                            } else {
+                                egui::Color32::from_rgb(190, 40, 40)
+                            };
+                            ui.colored_label(color, msg);
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("sync_subs_scroll")
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                for sub in &sync_rows {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "{} | {} | {} ({})",
+                                            sub.sync_id,
+                                            sub.target_path,
+                                            sub.last_outcome.as_deref().unwrap_or("未同步"),
+                                            sub.interval_minutes
+                                        ));
+                                        if ui
+                                            .add_enabled(!sync_running, egui::Button::new("立即同步"))
+                                            .clicked()
+                                        {
+                                            run_sync_id = Some(sub.sync_id.clone());
+                                        }
+                                        if ui.button("移除").clicked() {
+                                            remove_sync_id = Some(sub.sync_id.clone());
+                                        }
+                                    });
+                                }
+                            });
                     });
+                self.sync_url_input = sync_url;
+                self.sync_target_input = sync_target;
+                self.sync_interval_input = sync_interval;
                 if start {
                     self.apply_action(AppAction::StartQueue);
                 }
                 if stop {
                     self.apply_action(AppAction::StopQueue);
                 }
+                if add_sync {
+                    let mins = self.sync_interval_input.trim().parse::<u32>().unwrap_or(60);
+                    let url_c = self.sync_url_input.clone();
+                    let target_c = self.sync_target_input.clone();
+                    match self.add_sync_subscription(&url_c, &target_c, mins) {
+                        Ok(sub) => {
+                            self.sync_status =
+                                Some((true, format!("已添加周期同步: {}", sub.sync_id)));
+                        }
+                        Err(e) => {
+                            self.sync_status = Some((false, e));
+                        }
+                    }
+                }
+                if let Some(id) = run_sync_id {
+                    self.trigger_sync_run(id);
+                }
+                if let Some(id) = remove_sync_id {
+                    self.sync_subscriptions.remove(&id);
+                    self.persist_state();
+                    self.sync_status = Some((true, format!("已移除订阅 {} (保留本地文件)", id)));
+                }
             }
             UiDialog::SiteGrabber => {
+                let mut step = self.grabber_wizard_step.clamp(1, 4);
+                let mut url_in = self.grabber_url_input.clone();
+                let mut dir_in = self.grabber_out_dir_input.clone();
+                let mut same_site = self.grabber_same_site;
+                let mut max_depth = self.grabber_max_depth.min(5) as u32;
+                let mut max_pages = self.grabber_max_pages.clone();
+                let mut exts_in = self.grabber_extensions_input.clone();
+                let mut rewrite = self.grabber_rewrite_offline;
+                let mut allow_lan = self.grabber_allow_lan;
+                let in_flight = self.grabber_in_flight;
+                let grab_err = self.grabber_error.clone();
+                let summary_opt = self.grabber_last_summary.clone();
+                let mut run_grab = false;
                 let mut close = false;
-                egui::Window::new("站点抓取 (Site Grabber)")
+
+                egui::Window::new("站点抓取四步向导 (静态 HTML 抓取器)")
                     .open(&mut keep_open)
-                    .resizable(false)
-                    .default_width(460.0)
+                    .default_width(600.0)
                     .show(ctx, |ui| {
-                        ui.label(
-                            "四步站点抓取向导状态：视图模型已就绪，实际抓取规则仍按 P5-T02 补齐。",
-                        );
-                        if ui.button("返回").clicked() {
-                            close = true;
+                        ui.label(format!(
+                            "当前步骤: 第 {} / 4 步（仅抓取静态 HTML 链接，不执行页面 JavaScript）",
+                            step
+                        ));
+                        ui.separator();
+                        match step {
+                            1 => {
+                                ui.label("第 1 步：输入起始网页 URL");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut url_in)
+                                        .desired_width(520.0)
+                                        .hint_text("https://docs.example.com/guide/"),
+                                );
+                                ui.checkbox(&mut same_site, "仅抓取同站点域名 (防外链扩散)");
+                            }
+                            2 => {
+                                ui.label("第 2 步：保存目录与离线链接重写");
+                                ui.add(egui::TextEdit::singleline(&mut dir_in).desired_width(520.0));
+                                ui.checkbox(&mut rewrite, "保存后自动将 HTML 内链接改写为本地相对路径");
+                            }
+                            3 => {
+                                ui.label("第 3 步：深度、页数上限与文件过滤");
+                                ui.horizontal(|ui| {
+                                    ui.label("最大抓取深度 (0..5)");
+                                    ui.add(egui::Slider::new(&mut max_depth, 0..=5));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("最大保存文件数 (1..500)");
+                                    ui.add(egui::TextEdit::singleline(&mut max_pages).desired_width(80.0));
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("允许非 HTML 扩展名");
+                                    ui.add(egui::TextEdit::singleline(&mut exts_in).desired_width(390.0));
+                                });
+                                ui.checkbox(&mut allow_lan, "允许显式抓取局域网/本机回环地址 (仍阻断云元数据 169.254.*)");
+                            }
+                            _ => {
+                                ui.label("第 4 步：确认参数并启动站点抓取");
+                                ui.label(format!("起始 URL: {}", url_in));
+                                ui.label(format!("输出目录: {}", dir_in));
+                                ui.label(format!(
+                                    "深度={} | 最多={}页 | 同站={} | 离线改写={}",
+                                    max_depth, max_pages, same_site, rewrite
+                                ));
+                                if ui
+                                    .add_enabled(
+                                        !in_flight,
+                                        egui::Button::new(if in_flight {
+                                            "抓取进行中..."
+                                        } else {
+                                            "开始站点抓取"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    run_grab = true;
+                                }
+                            }
                         }
+                        if let Some(ref err) = grab_err {
+                            ui.colored_label(egui::Color32::from_rgb(190, 40, 40), err);
+                        }
+                        if let Some(ref summary) = summary_opt {
+                            ui.separator();
+                            ui.colored_label(
+                                egui::Color32::from_rgb(35, 130, 55),
+                                format!(
+                                    "上次结果: 抓取 {} 页, 保存 {} 文件, 共 {} B, 触发上限={}",
+                                    summary.pages_crawled,
+                                    summary.files_saved,
+                                    summary.total_bytes,
+                                    summary.truncated_by_limit
+                                ),
+                            );
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if step > 1 && ui.button("上一步").clicked() {
+                                step -= 1;
+                            }
+                            if step < 4 && ui.button("下一步").clicked() {
+                                step += 1;
+                            }
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
                     });
+
+                self.grabber_wizard_step = step;
+                self.grabber_url_input = url_in;
+                self.grabber_out_dir_input = dir_in;
+                self.grabber_same_site = same_site;
+                self.grabber_max_depth = (max_depth as u8).min(5);
+                self.grabber_max_pages = max_pages;
+                self.grabber_extensions_input = exts_in;
+                self.grabber_rewrite_offline = rewrite;
+                self.grabber_allow_lan = allow_lan;
+                if run_grab {
+                    self.trigger_site_grab_from_wizard();
+                }
                 if close {
                     keep_open = false;
                 }

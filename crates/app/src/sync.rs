@@ -49,3 +49,16 @@ pub fn evaluate_periodic_sync(
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSubscription {
+    pub sync_id: String,
+    pub url: String,
+    pub target_path: String,
+    pub interval_minutes: u32,
+    pub enabled: bool,
+    pub last_validator: Option<SourceValidator>,
+    pub last_sha256: Option<String>,
+    pub last_run_utc: Option<String>,
+    pub last_outcome: Option<String>,
+}

@@ -102,6 +102,10 @@ pub enum Commands {
     Zip(ZipCmd),
     /// Manage post-completion actions and shutdown countdown
     Completion(CompletionCmd),
+    /// Crawl static HTML websites via Site Grabber
+    Grabber(GrabberCmd),
+    /// Manage periodic synchronization subscriptions
+    Sync(SyncCmd),
     /// Control and inspect live GUI state
     Ui(UiCmd),
     /// Query redacted site-dialogue logs and run retention cleanup
@@ -382,6 +386,74 @@ pub enum CompletionSubcmd {
     },
     /// Cancel an active auto-shutdown countdown immediately
     CancelShutdown,
+}
+
+#[derive(Debug, Args)]
+pub struct GrabberCmd {
+    #[command(subcommand)]
+    pub action: GrabberSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GrabberSubcmd {
+    /// Run static HTML site grabber crawl (does not execute page JavaScript)
+    Run {
+        url: String,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        depth: u8,
+        #[arg(long, default_value_t = 100)]
+        max_pages: usize,
+        #[arg(long)]
+        extensions: Option<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        same_site: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        rewrite_offline: bool,
+        #[arg(long)]
+        allow_lan: bool,
+        #[arg(long, value_parser = ["system", "manual", "direct"])]
+        mode: Option<String>,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+    },
+    /// Show recent site grabber run summaries
+    History,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncCmd {
+    #[command(subcommand)]
+    pub action: SyncSubcmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncSubcmd {
+    /// Register a periodic file sync subscription
+    Add {
+        url: String,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        interval_min: u32,
+    },
+    /// List registered periodic sync subscriptions
+    List,
+    /// Run a periodic sync check/update cycle immediately
+    Run {
+        sync_id: String,
+        #[arg(long, value_parser = ["system", "manual", "direct"])]
+        mode: Option<String>,
+        #[arg(long)]
+        proxy: Option<String>,
+        #[arg(long, default_value_t = 15_000)]
+        timeout_ms: u64,
+    },
+    /// Remove a periodic sync subscription (preserves local file)
+    Remove { sync_id: String },
 }
 
 #[derive(Debug, Args)]
@@ -1378,6 +1450,77 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             ),
             CompletionSubcmd::CancelShutdown => {
                 call("completion.cancel_shutdown", serde_json::json!({}))
+            }
+        },
+        Commands::Grabber(g) => match &g.action {
+            GrabberSubcmd::Run {
+                url,
+                out_dir,
+                depth,
+                max_pages,
+                extensions,
+                same_site,
+                rewrite_offline,
+                allow_lan,
+                mode,
+                proxy,
+                timeout_ms,
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "grabber.run",
+                serde_json::json!({
+                    "url": url,
+                    "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "depth": depth,
+                    "max_pages": max_pages,
+                    "extensions": extensions,
+                    "same_site": same_site,
+                    "rewrite_offline": rewrite_offline,
+                    "allow_lan": allow_lan,
+                    "mode": mode,
+                    "proxy": proxy,
+                    "timeout_ms": timeout_ms,
+                }),
+                effective_remote_probe_ipc_timeout_ms(cli.timeout_ms, *timeout_ms, 120_000, 5000),
+                cli.no_autostart,
+            ),
+            GrabberSubcmd::History => call("grabber.history", serde_json::json!({})),
+        },
+        Commands::Sync(s) => match &s.action {
+            SyncSubcmd::Add {
+                url,
+                target,
+                interval_min,
+            } => call(
+                "sync.add",
+                serde_json::json!({
+                    "url": url,
+                    "target": target.to_string_lossy().to_string(),
+                    "interval_min": interval_min,
+                }),
+            ),
+            SyncSubcmd::List => call("sync.list", serde_json::json!({})),
+            SyncSubcmd::Run {
+                sync_id,
+                mode,
+                proxy,
+                timeout_ms,
+            } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "sync.run",
+                serde_json::json!({
+                    "sync_id": sync_id,
+                    "mode": mode,
+                    "proxy": proxy,
+                    "timeout_ms": timeout_ms,
+                }),
+                effective_remote_probe_ipc_timeout_ms(cli.timeout_ms, *timeout_ms, 120_000, 5000),
+                cli.no_autostart,
+            ),
+            SyncSubcmd::Remove { sync_id } => {
+                call("sync.remove", serde_json::json!({ "sync_id": sync_id }))
             }
         },
         Commands::Ui(u) => match &u.action {

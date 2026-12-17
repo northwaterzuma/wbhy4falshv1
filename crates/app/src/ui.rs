@@ -12,6 +12,8 @@ use crate::runner::{
 use crate::scheduler::{
     CompletionActionConfig, ShutdownCountdownState, trigger_os_shutdown_if_allowed,
 };
+use crate::sync::SyncSubscription;
+use mdm_engine::{GrabberRequest, GrabberRunSummary, PeriodicSyncAction, PeriodicSyncOutcome, PeriodicSyncRequest};
 use crate::site_log::{LogRedactor, SiteLogConfig, SiteLogStore};
 use crate::store::{JsonWalStore, PersistedState, StateRepository, reconcile_recovered_state};
 use crate::task_coordinator::TaskCoordinator;
@@ -212,6 +214,27 @@ pub struct RustCatchDesktopApp {
     pub zip_extract_in_flight: bool,
     pub zip_extract_status: Option<(bool, String)>,
     pub zip_extract_rx: Option<Receiver<Result<mdm_engine::ZipExtractResult, ErrorDetail>>>,
+    pub sync_subscriptions: BTreeMap<String, SyncSubscription>,
+    pub grabber_history: Vec<GrabberRunSummary>,
+    pub grabber_wizard_step: u8,
+    pub grabber_url_input: String,
+    pub grabber_out_dir_input: String,
+    pub grabber_same_site: bool,
+    pub grabber_max_depth: u8,
+    pub grabber_max_pages: String,
+    pub grabber_extensions_input: String,
+    pub grabber_rewrite_offline: bool,
+    pub grabber_allow_lan: bool,
+    pub grabber_in_flight: bool,
+    pub grabber_last_summary: Option<GrabberRunSummary>,
+    pub grabber_error: Option<String>,
+    pub grabber_rx: Option<Receiver<Result<GrabberRunSummary, ErrorDetail>>>,
+    pub sync_url_input: String,
+    pub sync_target_input: String,
+    pub sync_interval_input: String,
+    pub sync_in_flight: bool,
+    pub sync_status: Option<(bool, String)>,
+    pub sync_rx: Option<Receiver<Result<PeriodicSyncOutcome, ErrorDetail>>>,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -296,6 +319,27 @@ impl Default for RustCatchDesktopApp {
             zip_extract_in_flight: false,
             zip_extract_status: None,
             zip_extract_rx: None,
+            sync_subscriptions: BTreeMap::new(),
+            grabber_history: Vec::new(),
+            grabber_wizard_step: 1,
+            grabber_url_input: String::new(),
+            grabber_out_dir_input: default_download_directory(),
+            grabber_same_site: true,
+            grabber_max_depth: 2,
+            grabber_max_pages: "100".to_string(),
+            grabber_extensions_input: "html, htm, css, js, png, jpg, jpeg, gif, svg, pdf, zip".to_string(),
+            grabber_rewrite_offline: true,
+            grabber_allow_lan: false,
+            grabber_in_flight: false,
+            grabber_last_summary: None,
+            grabber_error: None,
+            grabber_rx: None,
+            sync_url_input: String::new(),
+            sync_target_input: String::new(),
+            sync_interval_input: "60".to_string(),
+            sync_in_flight: false,
+            sync_status: None,
+            sync_rx: None,
         }
     }
 }
@@ -472,6 +516,27 @@ impl RustCatchDesktopApp {
             zip_extract_in_flight: false,
             zip_extract_status: None,
             zip_extract_rx: None,
+            sync_subscriptions: BTreeMap::new(),
+            grabber_history: Vec::new(),
+            grabber_wizard_step: 1,
+            grabber_url_input: String::new(),
+            grabber_out_dir_input: default_download_directory(),
+            grabber_same_site: true,
+            grabber_max_depth: 2,
+            grabber_max_pages: "100".to_string(),
+            grabber_extensions_input: "html, htm, css, js, png, jpg, jpeg, gif, svg, pdf, zip".to_string(),
+            grabber_rewrite_offline: true,
+            grabber_allow_lan: false,
+            grabber_in_flight: false,
+            grabber_last_summary: None,
+            grabber_error: None,
+            grabber_rx: None,
+            sync_url_input: String::new(),
+            sync_target_input: String::new(),
+            sync_interval_input: "60".to_string(),
+            sync_in_flight: false,
+            sync_status: None,
+            sync_rx: None,
         };
 
         match state_store.load() {
@@ -496,6 +561,8 @@ impl RustCatchDesktopApp {
                 app.completion_action = persisted.completion_action.clone();
                 app.completion_action.shutdown_countdown_seconds =
                     app.completion_action.shutdown_countdown_seconds.max(30);
+                app.sync_subscriptions = persisted.sync_subscriptions.clone();
+                app.grabber_history = persisted.grabber_history.clone();
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -550,6 +617,8 @@ impl RustCatchDesktopApp {
             launch_at_startup: self.launch_at_startup,
             category_rules: self.category_rules.clone(),
             completion_action: self.completion_action.clone(),
+            sync_subscriptions: self.sync_subscriptions.clone(),
+            grabber_history: self.grabber_history.clone(),
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -693,6 +762,51 @@ impl RustCatchDesktopApp {
                     let msg = format!("提取失败 {:?}: {}", err.code, err.message);
                     self.push_log(LogLevel::Error, "zip_extract", msg.clone());
                     self.zip_extract_status = Some((false, msg));
+                }
+            }
+        }
+
+        let finished_grab = self.grabber_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = finished_grab {
+            self.grabber_in_flight = false;
+            self.grabber_rx = None;
+            match res {
+                Ok(summary) => {
+                    self.grabber_error = None;
+                    let msg = format!(
+                        "站点抓取完成: {} 页, {} 文件 ({} B) -> {}",
+                        summary.pages_crawled,
+                        summary.files_saved,
+                        summary.total_bytes,
+                        summary.output_dir
+                    );
+                    self.push_log(LogLevel::Info, &summary.project_id, msg);
+                    self.record_grabber_summary(summary.clone());
+                    self.grabber_last_summary = Some(summary);
+                }
+                Err(err) => {
+                    let msg = format!("{:?}: {}", err.code, err.message);
+                    self.grabber_error = Some(msg.clone());
+                    self.push_log(LogLevel::Error, "grabber", msg);
+                }
+            }
+        }
+
+        let finished_sync = self.sync_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(res) = finished_sync {
+            self.sync_in_flight = false;
+            self.sync_rx = None;
+            match res {
+                Ok(outcome) => {
+                    let msg = format!("[{}] {}", outcome.sync_id, outcome.message);
+                    self.push_log(LogLevel::Info, &outcome.sync_id, msg.clone());
+                    self.apply_sync_outcome(&outcome);
+                    self.sync_status = Some((true, msg));
+                }
+                Err(err) => {
+                    let msg = format!("同步失败 {:?}: {}", err.code, err.message);
+                    self.push_log(LogLevel::Error, "sync", msg.clone());
+                    self.sync_status = Some((false, msg));
                 }
             }
         }
@@ -1379,6 +1493,132 @@ impl RustCatchDesktopApp {
         self.shutdown_countdown.cancel();
         self.last_countdown_tick = None;
         self.status_message = "已取消队列完成自动关机倒计时".to_string();
+    }
+
+    pub fn record_grabber_summary(&mut self, summary: GrabberRunSummary) {
+        self.grabber_history.push(summary);
+        if self.grabber_history.len() > 20 {
+            let drain = self.grabber_history.len() - 20;
+            self.grabber_history.drain(0..drain);
+        }
+        self.persist_state();
+    }
+
+    pub fn trigger_site_grab_from_wizard(&mut self) {
+        let start_url = self.grabber_url_input.trim().to_string();
+        if let Err(err) = mdm_engine::validate_grabber_url(&start_url, self.grabber_allow_lan) {
+            self.grabber_error = Some(format!("{:?}: {}", err.code, err.message));
+            return;
+        }
+        let out_dir = PathBuf::from(if self.grabber_out_dir_input.trim().is_empty() {
+            default_download_directory()
+        } else {
+            self.grabber_out_dir_input.trim().to_string()
+        });
+        let max_pages = self
+            .grabber_max_pages
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(100)
+            .clamp(1, 500);
+        let allowed_extensions = normalize_extension_list(&self.grabber_extensions_input);
+        let project_id = format!("grab-{}", self.grabber_history.len() + 1);
+        let req = GrabberRequest {
+            project_id,
+            start_url,
+            output_dir: out_dir,
+            same_site_only: self.grabber_same_site,
+            max_depth: self.grabber_max_depth.min(5),
+            max_pages,
+            max_total_bytes: mdm_engine::MAX_GRABBER_TOTAL_BYTES,
+            allowed_extensions,
+            allow_explicit_lan: self.grabber_allow_lan,
+            rewrite_offline_links: self.grabber_rewrite_offline,
+            network_mode: self.network_mode.clone(),
+            proxy_url: self.proxy_url.clone(),
+            timeout_ms: 15_000,
+        };
+        self.grabber_in_flight = true;
+        self.grabber_error = None;
+        self.grabber_rx = Some(self.worker.spawn_site_grab(req));
+    }
+
+    pub fn add_sync_subscription(
+        &mut self,
+        raw_url: &str,
+        target_path: &str,
+        interval_minutes: u32,
+    ) -> Result<SyncSubscription, String> {
+        let trimmed_url = raw_url.trim();
+        let parsed = url::Url::parse(trimmed_url).map_err(|_| "URL 格式无效".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("仅支持 http/https 周期同步地址".to_string());
+        }
+        let trimmed_target = target_path.trim();
+        if trimmed_target.is_empty() {
+            return Err("目标保存路径不能为空".to_string());
+        }
+        let mut idx = self.sync_subscriptions.len() + 1;
+        let sync_id = loop {
+            let candidate = format!("sync-{}", idx);
+            if !self.sync_subscriptions.contains_key(&candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let sub = SyncSubscription {
+            sync_id: sync_id.clone(),
+            url: trimmed_url.to_string(),
+            target_path: trimmed_target.to_string(),
+            interval_minutes: interval_minutes.clamp(1, 10_080),
+            enabled: true,
+            last_validator: None,
+            last_sha256: None,
+            last_run_utc: None,
+            last_outcome: None,
+        };
+        self.sync_subscriptions.insert(sync_id, sub.clone());
+        self.persist_state();
+        Ok(sub)
+    }
+
+    pub fn apply_sync_outcome(&mut self, outcome: &PeriodicSyncOutcome) {
+        if let Some(sub) = self.sync_subscriptions.get_mut(&outcome.sync_id) {
+            sub.last_run_utc = Some(chrono::Utc::now().to_rfc3339());
+            sub.last_outcome = Some(format!("{:?}", outcome.action));
+            if matches!(
+                outcome.action,
+                PeriodicSyncAction::InitialDownloaded | PeriodicSyncAction::UpdatedWithBackup
+            ) {
+                if outcome.new_validator.is_some() {
+                    sub.last_validator = outcome.new_validator.clone();
+                }
+                if outcome.new_sha256.is_some() {
+                    sub.last_sha256 = outcome.new_sha256.clone();
+                }
+            }
+        }
+        self.persist_state();
+    }
+
+    pub fn trigger_sync_run(&mut self, sync_id: String) {
+        let Some(sub) = self.sync_subscriptions.get(&sync_id).cloned() else {
+            self.sync_status = Some((false, format!("未找到同步订阅: {}", sync_id)));
+            return;
+        };
+        self.sync_in_flight = true;
+        self.sync_status = Some((true, format!("正在执行同步 {} ...", sync_id)));
+        let req = PeriodicSyncRequest {
+            sync_id: sub.sync_id,
+            url: sub.url,
+            target_path: PathBuf::from(&sub.target_path),
+            last_validator: sub.last_validator,
+            last_sha256: sub.last_sha256,
+            network_mode: self.network_mode.clone(),
+            proxy_url: self.proxy_url.clone(),
+            timeout_ms: 15_000,
+        };
+        self.sync_rx = Some(self.worker.spawn_periodic_sync(req));
     }
 
     pub fn apply_category_rules_draft(&mut self) {

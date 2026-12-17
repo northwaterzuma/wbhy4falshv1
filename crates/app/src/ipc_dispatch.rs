@@ -215,6 +215,18 @@ impl RustCatchDesktopApp {
                 self.cancel_shutdown_countdown();
                 (self.ipc_completion_get(), false)
             }
+            "grabber.run" => (self.ipc_grabber_run(args), false),
+            "grabber.history" => (
+                IpcResponse::ok(serde_json::json!({ "runs": self.grabber_history })),
+                false,
+            ),
+            "sync.add" => (self.ipc_sync_add(args), false),
+            "sync.list" => {
+                let items: Vec<_> = self.sync_subscriptions.values().cloned().collect();
+                (IpcResponse::ok(serde_json::json!({ "subscriptions": items })), false)
+            }
+            "sync.run" => (self.ipc_sync_run(args), false),
+            "sync.remove" => (self.ipc_sync_remove(args), false),
             "ui.status" => (
                 IpcResponse::ok(serde_json::json!({
                     "selected_category": self.selected_category,
@@ -1289,6 +1301,209 @@ impl RustCatchDesktopApp {
         self.ipc_completion_get()
     }
 
+    fn ipc_grabber_run(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let allow_lan = args
+            .get("allow_lan")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if let Err(err) = mdm_engine::validate_grabber_url(raw_url, allow_lan) {
+            return err_response(err);
+        }
+        let (mode, proxy) = match self.resolve_network_override(args) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let out_dir = args
+            .get("out_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.default_download_dir.as_deref().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(default_download_directory()));
+        let max_depth = args
+            .get("depth")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2)
+            .min(5) as u8;
+        let max_pages = args
+            .get("max_pages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100)
+            .clamp(1, 500) as usize;
+        let same_site = args
+            .get("same_site")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let rewrite_offline = args
+            .get("rewrite_offline")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let allowed_extensions = args
+            .get("extensions")
+            .and_then(|v| v.as_str())
+            .map(crate::model::normalize_extension_list)
+            .unwrap_or_else(|| {
+                crate::model::normalize_extension_list(
+                    "html, htm, css, js, png, jpg, jpeg, gif, svg, pdf, zip",
+                )
+            });
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(30_000)
+            .clamp(200, 120_000);
+        let project_id = format!("grab-{}", self.grabber_history.len() + 1);
+        let req = mdm_engine::GrabberRequest {
+            project_id,
+            start_url: raw_url.to_string(),
+            output_dir: out_dir,
+            same_site_only: same_site,
+            max_depth,
+            max_pages,
+            max_total_bytes: mdm_engine::MAX_GRABBER_TOTAL_BYTES,
+            allowed_extensions,
+            allow_explicit_lan: allow_lan,
+            rewrite_offline_links: rewrite_offline,
+            network_mode: mode,
+            proxy_url: proxy,
+            timeout_ms,
+        };
+        match self.worker.run_site_grab_blocking(req) {
+            Ok(summary) => {
+                self.log_store.append_daemon(
+                    "info",
+                    "grabber",
+                    &format!(
+                        "url={} pages={} files={} bytes={} truncated={}",
+                        summary.start_url_redacted,
+                        summary.pages_crawled,
+                        summary.files_saved,
+                        summary.total_bytes,
+                        summary.truncated_by_limit
+                    ),
+                );
+                self.record_grabber_summary(summary.clone());
+                IpcResponse::ok(serde_json::to_value(summary).unwrap_or_default())
+            }
+            Err(err) => {
+                self.log_store.append_daemon(
+                    "error",
+                    "grabber",
+                    &format!("{:?}: {}", err.code, err.message),
+                );
+                err_response(err)
+            }
+        }
+    }
+
+    fn ipc_sync_add(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let Some(target) = args.get("target").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'target'");
+        };
+        let interval_min = args
+            .get("interval_min")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(1, 10_080) as u32;
+        match self.add_sync_subscription(raw_url, target, interval_min) {
+            Ok(sub) => IpcResponse::ok(serde_json::to_value(sub).unwrap_or_default()),
+            Err(msg) => IpcResponse::err(2, ErrorCode::InvalidRequest, msg),
+        }
+    }
+
+    fn ipc_sync_run(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(sync_id) = args
+            .get("sync_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'sync_id'");
+        };
+        let Some(sub) = self.sync_subscriptions.get(sync_id).cloned() else {
+            return IpcResponse::err(
+                10,
+                ErrorCode::NotFound,
+                format!("Sync subscription not found: {}", sync_id),
+            );
+        };
+        let (mode, proxy) = match self.resolve_network_override(args) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(15_000)
+            .clamp(200, 120_000);
+        let req = mdm_engine::PeriodicSyncRequest {
+            sync_id: sub.sync_id,
+            url: sub.url,
+            target_path: PathBuf::from(&sub.target_path),
+            last_validator: sub.last_validator,
+            last_sha256: sub.last_sha256,
+            network_mode: mode,
+            proxy_url: proxy,
+            timeout_ms,
+        };
+        match self.worker.run_periodic_sync_blocking(req) {
+            Ok(outcome) => {
+                self.log_store.append_daemon(
+                    "info",
+                    "sync",
+                    &format!(
+                        "id={} action={:?} status={} bytes={} backup={:?}",
+                        outcome.sync_id,
+                        outcome.action,
+                        outcome.remote_status,
+                        outcome.bytes_transferred,
+                        outcome.backup_path
+                    ),
+                );
+                self.apply_sync_outcome(&outcome);
+                IpcResponse::ok(serde_json::to_value(outcome).unwrap_or_default())
+            }
+            Err(err) => {
+                self.log_store.append_daemon(
+                    "error",
+                    "sync",
+                    &format!("id={} {:?}: {}", sync_id, err.code, err.message),
+                );
+                err_response(err)
+            }
+        }
+    }
+
+    fn ipc_sync_remove(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let Some(sync_id) = args
+            .get("sync_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'sync_id'");
+        };
+        if self.sync_subscriptions.remove(sync_id).is_none() {
+            return IpcResponse::err(
+                10,
+                ErrorCode::NotFound,
+                format!("Sync subscription not found: {}", sync_id),
+            );
+        }
+        self.persist_state();
+        IpcResponse::ok(serde_json::json!({
+            "removed_sync_id": sync_id,
+            "local_file_deleted": false,
+        }))
+    }
+
     fn ipc_ui_open_dialog(&mut self, args: &serde_json::Value) -> IpcResponse {
         let Some(name) = args.get("dialog").and_then(|v| v.as_str()) else {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'dialog'");
@@ -1298,6 +1513,7 @@ impl RustCatchDesktopApp {
             "info" => AppAction::OpenDownloadInfo,
             "options" => AppAction::OpenOptions,
             "scheduler" => AppAction::OpenScheduler,
+            "grabber" => AppAction::OpenGrabber,
             "zip" => AppAction::OpenZipPreview,
             "log" => AppAction::OpenTaskLog,
             "about" => AppAction::OpenAbout,
@@ -1306,7 +1522,7 @@ impl RustCatchDesktopApp {
                     2,
                     ErrorCode::InvalidRequest,
                     format!(
-                        "Unknown dialog '{}'; expected add|info|options|scheduler|zip|log|about",
+                        "Unknown dialog '{}'; expected add|info|options|scheduler|grabber|zip|log|about",
                         name
                     ),
                 );

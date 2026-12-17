@@ -49,6 +49,10 @@ pub struct PersistedState {
     pub category_rules: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub completion_action: crate::scheduler::CompletionActionConfig,
+    #[serde(default)]
+    pub sync_subscriptions: BTreeMap<String, crate::sync::SyncSubscription>,
+    #[serde(default)]
+    pub grabber_history: Vec<mdm_engine::GrabberRunSummary>,
 }
 
 impl Default for PersistedState {
@@ -72,6 +76,8 @@ impl Default for PersistedState {
             launch_at_startup: false,
             category_rules: crate::model::default_category_rules(),
             completion_action: crate::scheduler::CompletionActionConfig::default(),
+            sync_subscriptions: BTreeMap::new(),
+            grabber_history: Vec::new(),
         }
     }
 }
