@@ -419,6 +419,13 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50290590746` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155119575869`)、Ubuntu (`155119575813`)、macOS arm64 (`155119575872`) 三平台均 135 passed across 40 binaries, max_failed=0, warns=0**；`verify_v061_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_SIZE=124160`、`RSRC_TYPES=[3, 14]`（`RT_ICON` + `RT_GROUP_ICON` 已内嵌）、扩展图标完整、GUI `WorkingSet_MB=113.75`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V061_RELEASE.md](docs/handoff/HANDOFF_V061_RELEASE.md)。
 
+## v0.6.2 发布：MV3 跨站流嗅探权限、HLS/DASH 择优及端到端 Referer 透传（2026-12-18）
+
+- 提交与标签：`a72255d` 已发布正式版 [`v0.6.2`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.6.2)（Release Run `50296885046` `success`，`rustcatch-win64-portable.zip` 大小 **213,972,433 B** / `204.06 MB`，SHA-256 `273f8a262f3328ec6b6458b1c90baa87b9321ff9cf5e4abae6bad11b50d39df2`）。
+- 根因与改动：将 `extension/manifest.json` 的 `optional_host_permissions` 提升为 `host_permissions` 激活全站 `webRequest` 嗅探；在 `extension/background.js`/`video.js` 捕获请求真实 `Referer`、过滤 `.ts`/`.m4s`/`video/mp2t` 分片、实现 `pickBestSniffedMedia` 优选 `.m3u8`/`.mpd` 与标题命名；全链路在 `proc.rs`/`model.rs`/`runner.rs`/`ui.rs`/`ipc_dispatch.rs`/`nmhost`/`cli` 与 [agent.md](agent.md) 接入 `--referer` 与带查询串 `.m3u8`/`.mpd` 路由；修正 `http_transfer_e2e.rs` 中 `MockHttpServer` 重置计数 epoch 隔离竞态。
+- CI 与本机解包实测：`main` Run `50296878125` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155140832779`)、Ubuntu (`155140832747`)、macOS arm64 (`155140832700`) 三平台均 137 passed across 40 binaries, max_failed=0, warns=0**；`verify_v062_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、`EXTENSION_MANIFEST=OK`、`WorkingSet_MB=112.52`、`CLEAN_EXIT_CODE=0`，且在本地 `Referer` 门控 HTTP 服务器实测中不带 `--referer` 复现 `AuthRequired` (`HTTP 403`)，携带 `--referer` 成功 `Completed` 并校验 SHA-256 一致（`131,072 B`）。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V062_RELEASE.md](docs/handoff/HANDOFF_V062_RELEASE.md)。
+
 
 
 
