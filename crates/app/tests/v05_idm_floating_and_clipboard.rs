@@ -304,3 +304,28 @@ fn format_expr_and_prompt_download_honor_resolution_and_audio_only_selection() {
     assert_eq!(d2["filename"], "youtube_zEYbS2DuGQ4.m4a");
     assert_eq!(d2["category"], "音乐 (Music)");
 }
+
+#[test]
+fn desktop_and_extension_icons_are_valid_and_complete() {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icons/icon-256.png"))
+        .expect("embedded 256px PNG icon must decode");
+    assert_eq!(icon.width, 256);
+    assert_eq!(icon.height, 256);
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    assert!(repo_root.join("assets/icons/app.ico").is_file());
+    let manifest_raw =
+        std::fs::read_to_string(repo_root.join("extension/manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    for size in ["16", "32", "48", "128"] {
+        let rel = manifest["icons"][size].as_str().expect("manifest icons entry");
+        assert!(
+            repo_root.join("extension").join(rel).is_file(),
+            "missing extension icon {}",
+            rel
+        );
+        assert_eq!(manifest["action"]["default_icon"][size].as_str(), Some(rel));
+    }
+}

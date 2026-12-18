@@ -394,7 +394,12 @@ mod win_tray {
                     );
                     let class_w = to_wide_nul(&class_name_str);
                     let win_title_w = to_wide_nul("RustCatchTray");
-                    let h_icon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
+                    let embedded_icon = unsafe { LoadIconW(h_instance, 1usize as *const u16) };
+                    let h_icon = if embedded_icon.is_null() {
+                        unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) }
+                    } else {
+                        embedded_icon
+                    };
 
                     let wc = WndClassW {
                         style: 0,
