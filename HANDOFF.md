@@ -412,6 +412,14 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50288621789` 4/4 `success`——契约套件（`25/25`）与 **Windows (`155112928085`)、Ubuntu (`155112928064`)、macOS arm64 (`155112928189`) 三平台均 134 passed across 40 binaries, max_failed=0, warns=0**；`verify_v060_release.py` 实测 `PE_SUBSYSTEM=2`、`ui prompt-download --max-height 720` 正常、`WorkingSet_MB=114.31`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`、`media formats` 首次 `2906 ms` 返 5 档格式/二次 `19 ms` 命中缓存，`task add --max-height 480 --wait` 实测落盘 `69,122,407 B` 并经 `ffprobe` 校验确为 **`av1 852x480 + aac`**。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V060_RELEASE.md](docs/handoff/HANDOFF_V060_RELEASE.md)。
 
+## v0.6.1 发布：全端定制应用图标、托盘图标与浏览器扩展图标集成（2026-12-18）
+
+- 提交与标签：`912610b` 已发布正式版 [`v0.6.1`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.6.1)（Release Run `50290595685`, Job `155119492241`, 4m31s `success`，`rustcatch-win64-portable.zip` 大小 **213,960,926 B** / `204.05 MB`，SHA-256 `b132cba18fbd5bc48e1b75166714b4017fe6f9f70d9f4a45a5ced12bc55b225e`）。
+- 本轮改动：从 `video_downloader_icons_v3 (1).zip` 提取 `app.ico`/`app.icns`/`icon-256.png`/`icon-64.png` 至 `assets/icons/` 与 16/32/48/128px PNG 至 `extension/icons/`；新增零依赖 `crates/app/build.rs` 在 `windows + msvc` 调用 Windows SDK `rc.exe` 嵌入 `1 ICON app.ico` 到 `rustcatch.exe`；`main.rs` 使用 `eframe::icon_data::from_png_bytes` 设置窗口图标；`tray.rs` 优先 `LoadIconW(h_instance, 1)` 加载自定义托盘图标；`extension/manifest.json` 接入 `icons` 与 `action.default_icon`；在 `v05_idm_floating_and_clipboard.rs` 新增图标与清单校验测试。
+- CI 与本机解包实测：`main` Run `50290590746` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155119575869`)、Ubuntu (`155119575813`)、macOS arm64 (`155119575872`) 三平台均 135 passed across 40 binaries, max_failed=0, warns=0**；`verify_v061_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_SIZE=124160`、`RSRC_TYPES=[3, 14]`（`RT_ICON` + `RT_GROUP_ICON` 已内嵌）、扩展图标完整、GUI `WorkingSet_MB=113.75`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V061_RELEASE.md](docs/handoff/HANDOFF_V061_RELEASE.md)。
+
+
 
 
 
