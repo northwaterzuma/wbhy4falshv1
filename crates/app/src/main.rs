@@ -222,6 +222,7 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(move |cc| {
             let mut app = RustCatchDesktopApp::new_persistent(data_dir.clone(), log_dir.clone());
+            app.ensure_official_browser_bridge_registered();
             let effective_cjk =
                 app.use_system_cjk_font || mdm_app::fonts::env_requests_system_cjk_font();
             mdm_app::fonts::install_chinese_font_with_option(&cc.egui_ctx, effective_cjk);

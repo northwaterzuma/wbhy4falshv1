@@ -13,6 +13,10 @@ fn current_epoch_ms() -> u64 {
 
 fn collect_allowed_origins(data_dir: &std::path::Path) -> Vec<String> {
     let mut set = BTreeSet::new();
+    set.insert(format!(
+        "chrome-extension://{}/",
+        mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID
+    ));
     set.insert("chrome-extension://rustcatchdevid000000000000000000/".to_string());
     set.insert("chrome-extension://rustcatchprodid00000000000000000/".to_string());
 

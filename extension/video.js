@@ -26,6 +26,18 @@
   let cachedFormats = null;
   let probeStatusText = "";
   let probeSeq = 0;
+  let hoveredTarget = null;
+  let hoverUpdateScheduled = false;
+
+  const CANDIDATE_SELECTORS =
+    "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .wbpv-poster, .video-js, .vue-video-player, .bpx-player-video-area";
+  const WEIBO_CONTAINER_SELECTORS =
+    '[class*="VideoBox"], [class*="FeedVideo"], [class*="video_box"], [class*="card-video"], [class*="media-video"], [class*="video-player"]';
+
+  function isWeiboHost() {
+    const h = (location.hostname || "").toLowerCase();
+    return h === "weibo.com" || h.endsWith(".weibo.com") || h === "video.weibo.com";
+  }
 
   function triggerDownload(meta, qualityOpt) {
     closeMenu();
@@ -340,19 +352,39 @@
     return barEl;
   }
 
-  function collectCandidateElements(root, depth, out) {
+  function collectCandidateElements(root, depth, out, seen) {
     if (!root || depth > 6) return;
+    if (!seen) seen = new Set();
     if (root.querySelectorAll) {
-      const direct = root.querySelectorAll(
-        "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .vue-video-player, .bpx-player-video-area"
-      );
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+      const direct = root.querySelectorAll(CANDIDATE_SELECTORS);
       for (const el of direct) {
-        out.push(el);
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+      if (isWeiboHost()) {
+        const wbDirect = root.querySelectorAll(WEIBO_CONTAINER_SELECTORS);
+        for (const el of wbDirect) {
+          if (seen.has(el)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width > vw * 0.95 && r.height > vh * 0.92) continue;
+          if (
+            el.querySelector &&
+            !el.querySelector('video, img, canvas, svg, [class*="play"]')
+          ) {
+            continue;
+          }
+          seen.add(el);
+          out.push(el);
+        }
       }
       const all = root.querySelectorAll("*");
       for (const el of all) {
         if (el.shadowRoot) {
-          collectCandidateElements(el.shadowRoot, depth + 1, out);
+          collectCandidateElements(el.shadowRoot, depth + 1, out, seen);
         }
       }
     }
@@ -406,19 +438,54 @@
     return { srcUrl, videoPageUrl, postPageUrl };
   }
 
+  function isValidCandidateRect(v, vw, vh) {
+    if (!v || !v.getBoundingClientRect) return null;
+    const rect = v.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 90) return null;
+    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) return null;
+    if (
+      isWeiboHost() &&
+      v.tagName !== "VIDEO" &&
+      v.tagName !== "BWP-VIDEO" &&
+      rect.width > vw * 0.95 &&
+      rect.height > vh * 0.92
+    ) {
+      return null;
+    }
+    if (isElementHidden(v)) return null;
+    return rect;
+  }
+
+  function resolvePreferredMediaElement(el, vw, vh) {
+    if (!el) return null;
+    if (el.tagName !== "VIDEO" && el.querySelector) {
+      const innerVideo = el.querySelector("video");
+      if (innerVideo && isValidCandidateRect(innerVideo, vw, vh)) {
+        return innerVideo;
+      }
+    }
+    return el;
+  }
+
   function findBestVisibleVideo() {
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+
+    if (hoveredTarget && document.documentElement && document.documentElement.contains(hoveredTarget)) {
+      const preferred = resolvePreferredMediaElement(hoveredTarget, vw, vh);
+      if (preferred && isValidCandidateRect(preferred, vw, vh)) {
+        return preferred;
+      }
+    }
+
     const candidates = [];
     collectCandidateElements(document, 0, candidates);
     let best = null;
     let bestScore = 0;
-    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
     for (const v of candidates) {
-      const rect = v.getBoundingClientRect();
-      if (rect.width < 180 || rect.height < 100) continue;
-      if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
-      if (isElementHidden(v)) continue;
+      const rect = isValidCandidateRect(v, vw, vh);
+      if (!rect) continue;
       const visW = Math.min(rect.right, vw) - Math.max(rect.left, 0);
       const visH = Math.min(rect.bottom, vh) - Math.max(rect.top, 0);
       const area = visW * visH;
@@ -429,7 +496,7 @@
         best = v;
       }
     }
-    return best;
+    return resolvePreferredMediaElement(best, vw, vh);
   }
 
   function updateFloatingBar() {
@@ -437,6 +504,7 @@
       lastPageUrl = location.href;
       cachedFormatsUrl = null;
       cachedFormats = null;
+      hoveredTarget = null;
       closeMenu();
     }
     if (!document.documentElement) return;
@@ -454,8 +522,10 @@
     const bar = ensureBar();
     const rect = video.getBoundingClientRect();
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
     const barWidth = 192;
-    const top = Math.max(8, Math.min(rect.top + 8, (window.innerHeight || 720) - 40));
+    const minTop = isWeiboHost() && rect.top < 64 && rect.bottom > 116 ? 64 : 8;
+    const top = Math.max(minTop, Math.min(rect.top + 8, vh - 40));
     const left = Math.max(8, Math.min(rect.right - barWidth - 8, vw - barWidth - 8));
     bar.style.top = `${Math.round(top)}px`;
     bar.style.left = `${Math.round(left)}px`;
@@ -464,6 +534,37 @@
       positionMenu();
     }
   }
+
+  function handlePointerHover(ev) {
+    const t = ev && ev.target;
+    if (!t || typeof t.closest !== "function") return;
+    if ((barEl && barEl.contains(t)) || (menuEl && menuEl.contains(t))) {
+      return;
+    }
+    const selector = isWeiboHost()
+      ? `${CANDIDATE_SELECTORS}, ${WEIBO_CONTAINER_SELECTORS}`
+      : CANDIDATE_SELECTORS;
+    const hit = t.closest(selector);
+    if (!hit) return;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const preferred = resolvePreferredMediaElement(hit, vw, vh);
+    if (!preferred || !isValidCandidateRect(preferred, vw, vh)) return;
+    if (hoveredTarget !== preferred) {
+      hoveredTarget = preferred;
+      if (!hoverUpdateScheduled) {
+        hoverUpdateScheduled = true;
+        setTimeout(() => {
+          hoverUpdateScheduled = false;
+          updateFloatingBar();
+        }, 80);
+      }
+    }
+  }
+
+  document.addEventListener("pointermove", handlePointerHover, { passive: true, capture: true });
+  document.addEventListener("mouseover", handlePointerHover, { passive: true, capture: true });
+  document.addEventListener("play", updateFloatingBar, true);
 
   document.addEventListener(
     "click",

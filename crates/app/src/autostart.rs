@@ -15,6 +15,65 @@ pub const CHROMIUM_NMH_SUBKEY: &str =
     r"Software\Chromium\NativeMessagingHosts\com.rustcatch.bridge";
 pub const FIREFOX_NMH_SUBKEY: &str =
     r"Software\Mozilla\NativeMessagingHosts\com.rustcatch.bridge";
+/// Built-in fixed 32-char Chrome/Edge extension ID derived from `extension/manifest.json` `"key"`.
+pub const OFFICIAL_CHROME_EXTENSION_ID: &str = "dhijcoaeibjnahlopghmegilfdcebbef";
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut cleaned = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        cleaned.push(b);
+    }
+    if cleaned.is_empty() || cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        if pad1 && !pad2 {
+            return None;
+        }
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad1 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad2 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Derives Chromium's 32-char `a..p` extension ID from a base64 DER SPKI `"key"`.
+pub fn derive_chrome_extension_id_from_base64_spki(key_b64: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let der = decode_base64_standard(key_b64)?;
+    let hash = Sha256::digest(&der);
+    let mut id = String::with_capacity(32);
+    for &byte in &hash[..16] {
+        id.push((b'a' + (byte >> 4)) as char);
+        id.push((b'a' + (byte & 0x0f)) as char);
+    }
+    Some(id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOs {

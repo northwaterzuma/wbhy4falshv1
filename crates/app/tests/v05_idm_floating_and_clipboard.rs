@@ -390,3 +390,49 @@ fn hls_query_routing_and_referer_persistence_work_end_to_end() {
         Some("https://site.example/watch/99")
     );
 }
+
+#[test]
+fn official_extension_manifest_key_derives_fixed_extension_id() {
+    use mdm_app::autostart::{
+        OFFICIAL_CHROME_EXTENSION_ID, derive_chrome_extension_id_from_base64_spki,
+    };
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let manifest_raw =
+        std::fs::read_to_string(repo_root.join("extension/manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let key_b64 = manifest["key"]
+        .as_str()
+        .expect("extension/manifest.json must contain permanent RSA public key");
+    let derived = derive_chrome_extension_id_from_base64_spki(key_b64)
+        .expect("manifest key must decode cleanly from base64 SPKI DER");
+    assert_eq!(derived, OFFICIAL_CHROME_EXTENSION_ID);
+    assert_eq!(derived.len(), 32);
+    assert!(derived.chars().all(|c| ('a'..='p').contains(&c)));
+}
+
+#[test]
+fn ensure_official_browser_bridge_registered_respects_disable_guard() {
+    let dir = temp_dir("rustcatch-v064-auto-bridge");
+    let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    // Under missing sibling nmhost (test binary dir), startup auto-register is a safe no-op.
+    app.ensure_official_browser_bridge_registered();
+
+    // Even when extra ID is empty or duplicates the official ID, manifest always includes OFFICIAL_CHROME_EXTENSION_ID.
+    let manifest_empty = app.build_browser_bridge_manifest("");
+    let expected_origin = format!(
+        "chrome-extension://{}/",
+        mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID
+    );
+    let origins = manifest_empty["allowed_origins"].as_array().unwrap();
+    assert_eq!(origins.len(), 1);
+    assert_eq!(origins[0].as_str(), Some(expected_origin.as_str()));
+
+    let manifest_extra = app.build_browser_bridge_manifest("customtestid0000000000000000000");
+    let origins_extra = manifest_extra["allowed_origins"].as_array().unwrap();
+    assert_eq!(origins_extra.len(), 2);
+    assert!(origins_extra.iter().any(|v| v.as_str() == Some(expected_origin.as_str())));
+    assert!(origins_extra.iter().any(|v| v.as_str() == Some("chrome-extension://customtestid0000000000000000000/")));
+}

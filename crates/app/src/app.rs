@@ -166,6 +166,21 @@ impl eframe::App for RustCatchDesktopApp {
                         action = Some(AppAction::OpenTaskLog);
                     }
                 });
+                ui.menu_button("设置(S)", |ui| {
+                    if ui.button("下载目录与常规选项...").clicked() {
+                        action = Some(AppAction::OpenOptions);
+                    }
+                    if ui.button("浏览器集成 (Chrome / Edge)...").clicked() {
+                        action = Some(AppAction::OpenBrowserIntegration);
+                    }
+                    ui.separator();
+                    if ui.button("网络与代理设置...").clicked() {
+                        action = Some(AppAction::OpenOptions);
+                    }
+                    if ui.button("文件分类规则...").clicked() {
+                        action = Some(AppAction::OpenOptions);
+                    }
+                });
                 ui.menu_button("帮助(H)", |ui| {
                     if ui.button("关于 RustCatch").clicked() {
                         action = Some(AppAction::OpenAbout);
@@ -740,6 +755,10 @@ impl RustCatchDesktopApp {
                 let proxy_testing = self.proxy_test_in_flight;
                 let proxy_status = self.proxy_test_status.clone();
                 let dialogue_dir = self.log_store.site_dialogue_dir();
+                let is_bridge_ok = self.is_browser_bridge_registered();
+                let mut open_dl_dir = false;
+                let mut auto_register_bridge = false;
+                let mut open_browser_wizard = false;
                 let mut run_proxy_test = false;
                 let mut reset_rules = false;
                 let mut save = false;
@@ -748,14 +767,17 @@ impl RustCatchDesktopApp {
                 egui::Window::new("选项 (Options)")
                     .open(&mut keep_open)
                     .resizable(false)
-                    .default_width(580.0)
+                    .default_width(600.0)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("默认保存目录");
                             ui.add(
                                 egui::TextEdit::singleline(&mut dir_input)
-                                    .desired_width(390.0),
+                                    .desired_width(350.0),
                             );
+                            if ui.button("打开目录").clicked() {
+                                open_dl_dir = true;
+                            }
                         });
                         ui.horizontal(|ui| {
                             ui.label("默认单任务最大连接数");
@@ -867,6 +889,30 @@ impl RustCatchDesktopApp {
                                 });
                             });
                         ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("浏览器集成:");
+                            if is_bridge_ok {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(35, 130, 55),
+                                    format!(
+                                        "已自动注册 (固定 ID: {})",
+                                        crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
+                                    ),
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(190, 90, 20),
+                                    "未注册",
+                                );
+                            }
+                            if ui.button("重新自动注册").clicked() {
+                                auto_register_bridge = true;
+                            }
+                            if ui.button("浏览器集成向导...").clicked() {
+                                open_browser_wizard = true;
+                            }
+                        });
+                        ui.separator();
                         ui.label(format!("网站对话日志目录: {}", dialogue_dir.display()));
                         ui.separator();
                         ui.horizontal(|ui| {
@@ -897,6 +943,21 @@ impl RustCatchDesktopApp {
                 self.options_shutdown_countdown_secs = shutdown_secs;
                 self.options_category_rules = rule_drafts;
 
+                if open_dl_dir {
+                    let trimmed_dir = self.options_dir_input.trim();
+                    if !trimmed_dir.is_empty() {
+                        let path = std::path::PathBuf::from(trimmed_dir);
+                        let _ = std::fs::create_dir_all(&path);
+                        let _ = Self::spawn_os_open_path(&path, false, false);
+                    }
+                }
+                if auto_register_bridge {
+                    let custom_id = self.browser_extension_id.clone();
+                    self.install_browser_bridge_from_ui(&custom_id);
+                }
+                if open_browser_wizard {
+                    next_dialog = Some(UiDialog::BrowserIntegration);
+                }
                 if reset_rules {
                     self.reset_category_rules_draft_to_default();
                 }
@@ -1319,44 +1380,42 @@ impl RustCatchDesktopApp {
                 egui::Window::new("浏览器集成 (Chrome / Edge 浮动下载条)")
                     .open(&mut keep_open)
                     .resizable(false)
-                    .default_width(580.0)
+                    .default_width(600.0)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("桥接状态:");
                             if is_registered {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(35, 130, 55),
-                                    "已注册 Chrome / Edge Native Host (com.rustcatch.bridge)",
+                                    format!(
+                                        "已自动注册 Chrome / Edge Native Host (固定 ID: {})",
+                                        crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
+                                    ),
                                 );
                             } else {
                                 ui.colored_label(
                                     egui::Color32::from_rgb(190, 90, 20),
-                                    "未注册（完成下面 3 步即可实现视频浮动条与点击自动弹框）",
+                                    "未注册（点击下方按钮可立即自动注册，无需复制 ID）",
                                 );
                             }
                         });
+                        ui.label(format!(
+                            "内置永久扩展 ID: {}（已锁定 manifest.json 公钥，升级或移动目录不再变化，程序启动时会自动写入注册表）",
+                            crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
+                        ));
                         ui.separator();
-                        ui.label("第 1 步：打开 Chrome / Edge 扩展管理页 (chrome://extensions 或 edge://extensions)，打开“开发者模式”，点击“加载已解压的扩展程序”，选择下方目录：");
+                        ui.label("只需浏览器侧操作 1 次（Chrome/Edge 安全策略禁止外部程序静默安装扩展）：");
+                        ui.label("1. 打开 chrome://extensions 或 edge://extensions，开启“开发者模式”，点击“加载已解压的扩展程序”选择下方 extension/ 目录（升级覆盖后点一次扩展“刷新”即可）：");
                         ui.horizontal(|ui| {
                             ui.label(ext_dir.display().to_string());
                             if ui.button("打开 extension/ 目录").clicked() {
                                 open_dir = true;
                             }
                         });
+                        ui.label("2. 若视频网页在安装前已打开，刷新该标签页后播放 1 秒即可看到「↓ 用 RustCatch 下载 ▾」浮动条。");
                         ui.add_space(4.0);
-                        ui.label("第 2 步：从浏览器扩展卡片复制 32 位“ID”粘贴到下方：");
                         ui.horizontal(|ui| {
-                            ui.label("扩展 ID");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ext_id)
-                                    .hint_text("例如 abcdefghijklmnopqrstuvwxyzabcdef")
-                                    .desired_width(360.0),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.label("第 3 步：点击下方按钮自动写入清单与注册表（首次或重装后执行一次即可）：");
-                        ui.horizontal(|ui| {
-                            if ui.button("一键注册 Chrome & Edge 桥接").clicked() {
+                            if ui.button("重新自动注册 Chrome & Edge 桥接").clicked() {
                                 do_install = true;
                             }
                             if ui.button("卸载桥接").clicked() {
@@ -1366,6 +1425,19 @@ impl RustCatchDesktopApp {
                                 close = true;
                             }
                         });
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("高级：自定义扩展 ID（一般无需填写）")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("额外扩展 ID");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut ext_id)
+                                            .hint_text("留空即可；仅自签名打包测试时填写 32 位 ID")
+                                            .desired_width(340.0),
+                                    );
+                                });
+                            });
                         if let Some((ok, msg)) = &status {
                             ui.separator();
                             let color = if *ok {

@@ -1809,12 +1809,39 @@ impl RustCatchDesktopApp {
         }
     }
 
-    pub fn install_browser_bridge_from_ui(&mut self, extension_id_raw: &str) {
-        let ext_id = extension_id_raw.trim();
-        if ext_id.is_empty() {
-            self.browser_integration_status =
-                Some((false, "请先粘贴 Chrome/Edge 扩展程序页面显示的 32 位扩展 ID".to_string()));
+    /// Automatically registers the built-in fixed Chrome/Edge Extension ID on startup
+    /// when `RUSTCATCH_DISABLE_REGISTRY_WRITES=1` is not set and `rustcatch-nmhost` sits
+    /// beside the GUI executable.
+    pub fn ensure_official_browser_bridge_registered(&mut self) {
+        if crate::autostart::registry_writes_disabled() {
             return;
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let nmhost_name = if cfg!(windows) {
+            "rustcatch-nmhost.exe"
+        } else {
+            "rustcatch-nmhost"
+        };
+        if !exe_dir.join(nmhost_name).is_file() {
+            return;
+        }
+        let extra = self.browser_extension_id.clone();
+        self.install_browser_bridge_from_ui(&extra);
+    }
+
+    pub fn build_browser_bridge_manifest(&self, extension_id_raw: &str) -> serde_json::Value {
+        let extra_ext_id = extension_id_raw.trim().trim_matches('/');
+        let mut allowed_origins = vec![format!(
+            "chrome-extension://{}/",
+            crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
+        )];
+        if !extra_ext_id.is_empty()
+            && extra_ext_id != crate::autostart::OFFICIAL_CHROME_EXTENSION_ID
+        {
+            allowed_origins.push(format!("chrome-extension://{}/", extra_ext_id));
         }
         let exe_dir = std::env::current_exe()
             .ok()
@@ -1827,13 +1854,18 @@ impl RustCatchDesktopApp {
         };
         let nmhost_path =
             crate::autostart::strip_windows_verbatim_prefix(&exe_dir.join(nmhost_name));
-        let manifest_json = serde_json::json!({
+        serde_json::json!({
             "name": "com.rustcatch.bridge",
             "description": "RustCatch Native Messaging Host Bridge",
             "path": nmhost_path.to_string_lossy(),
             "type": "stdio",
-            "allowed_origins": [format!("chrome-extension://{}/", ext_id.trim_matches('/'))]
-        });
+            "allowed_origins": allowed_origins
+        })
+    }
+
+    pub fn install_browser_bridge_from_ui(&mut self, extension_id_raw: &str) {
+        let extra_ext_id = extension_id_raw.trim().trim_matches('/');
+        let manifest_json = self.build_browser_bridge_manifest(extra_ext_id);
         let data_dir = self
             .state_store
             .as_ref()
@@ -1888,11 +1920,15 @@ impl RustCatchDesktopApp {
             }
         }
 
-        self.browser_extension_id = ext_id.to_string();
+        self.browser_extension_id = extra_ext_id.to_string();
         self.persist_state();
         self.browser_integration_status = Some((
             true,
-            format!("Chrome & Edge 桥接注册成功（清单: {}）", abs_manifest.display()),
+            format!(
+                "Chrome & Edge 桥接已自动注册（固定扩展 ID: {}，清单: {}）",
+                crate::autostart::OFFICIAL_CHROME_EXTENSION_ID,
+                abs_manifest.display()
+            ),
         ));
     }
 
@@ -2320,7 +2356,7 @@ impl RustCatchDesktopApp {
         }
     }
 
-    fn spawn_os_open_path(
+    pub(crate) fn spawn_os_open_path(
         path: &std::path::Path,
         reveal: bool,
         is_file: bool,

@@ -583,7 +583,7 @@ pub struct RegisterHostArgs {
     #[arg(long)]
     pub exe: Option<String>,
     /// Chrome/Edge extension ID allowed to connect via Native Messaging
-    #[arg(long, default_value = "rustcatchdevid000000000000000000")]
+    #[arg(long, default_value = mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID)]
     pub extension_id: String,
     /// Write com.rustcatch.bridge.json manifest file to this path
     #[arg(long)]
@@ -764,8 +764,12 @@ fn handle_register_host(
     ))
     .to_string_lossy()
     .to_string();
-    let chromium_manifest =
-        generate_native_host_manifest(&exe_path, &[host_args.extension_id.clone()]);
+    let mut chromium_ids = vec![mdm_app::autostart::OFFICIAL_CHROME_EXTENSION_ID.to_string()];
+    let requested_id = host_args.extension_id.trim();
+    if !requested_id.is_empty() && !chromium_ids.iter().any(|id| id == requested_id) {
+        chromium_ids.push(requested_id.to_string());
+    }
+    let chromium_manifest = generate_native_host_manifest(&exe_path, &chromium_ids);
     let firefox_manifest =
         generate_firefox_native_host_manifest(&exe_path, &[host_args.extension_id.clone()]);
     let primary_manifest = if host_args.browser == "firefox" {
