@@ -377,3 +377,16 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - 本机解包实测（`verify_v040_release.py`）：`COMPONENT_LOCK.json` 为 `resolved_verified`（`ytdlp-2026.12.12-deno-v2.9.9-ffmpeg-n9.1`），`doctor --verify-components` 返回 `os=windows` / `tray_supported=true`，`register-host --browser firefox` 与 `sftp://` 拒绝/`ftp` 路由正常，`rustcatch.exe --start-minimized` 空闲内存 **`114.62 MB`**、`CLEAN_EXIT_CODE=0`。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V040_RELEASE.md](docs/handoff/HANDOFF_V040_RELEASE.md)。
 
+## v0.4.1 热修复发布：YouTube 403 分类、代理透传与 Cookies 支持（2026-12-17）
+
+- 提交与标签：`bec1833` 已发布正式版 [`v0.4.1`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.4.1)（Release Run `50048588717` `success`，`rustcatch-win64-portable.zip` 大小 `213,587,845 B`，SHA-256 `ad72bf3703035f8c8df688ac7c4ae2ea6dbc85a8c099f2ae58d96fedfef01b11`）；CI Run `50048579741` 中契约套件与 Ubuntu/Windows 均 `success`（`macos-latest` 当时取消）。
+- 实测：修正 `IpBlocked` 错误分类、`yt-dlp` `--proxy ""` (`direct`) / `system` 环境变量代理透传与可选 `ytdlp_cookies_file`；真机验证 `https://www.youtube.com/shorts/zEYbS2DuGQ4?feature=share` 成功落盘 `youtube_zEYbS2DuGQ4.webm`（`6,180,044 B`）。
+
+## v0.5.0 发布：IDM 风格视频浮动下载条、自动弹窗、剪贴板监听与浏览器集成向导（2026-12-18）
+
+- 提交与标签：`d0d2c33` 已发布正式版 [`v0.5.0`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.5.0)（Release Run `50273851738` `success`，`rustcatch-win64-portable.zip` 大小 **213,651,042 B** / `203.75 MB`，SHA-256 `915dd5f74508e2344006b008a5052dc5f19dbdb1043b4f0fca0cd4830e66bf72`）。
+- 本轮改动：重构 `extension/video.js` 视口 `<video>` 浮动下载条（`↓ 用 RustCatch 下载`）；新增 `ui.prompt_download` IPC / `ui prompt-download` CLI、Win32 前置唤醒（`SetWindowPos` Topmost 脉冲）与可配置“跳过下载框直接后台开始”；新增 `clipboard.rs` 剪贴板可下载 URL 监听（默认开启）；`nmhost` 支持 Core 未运行时自动拉起 `rustcatch.exe`；新增工具栏 `浏览器集成` 按钮与 `UiDialog::BrowserIntegration` 三步配对向导。
+- CI 与本机解包实测：`main` Run `50273844333` 4/4 `success`（Contract Suite 25/25；Windows/Ubuntu/macOS 三平台均 **127 passed across 40 binaries, max_failed=0, warns=0**）；本机解包执行 `verify_v050_release.py` 全过（`COMPONENT_LOCK=resolved_verified`、`ui prompt-download` 弹出 `DownloadInfo` 且 `hidden_to_tray=False`、`ui open-dialog browser` 正常、GUI `WorkingSet_MB=120.68`、`CLEAN_EXIT_CODE=0`）。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V050_RELEASE.md](docs/handoff/HANDOFF_V050_RELEASE.md)。
+
+
