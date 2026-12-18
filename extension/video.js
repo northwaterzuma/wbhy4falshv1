@@ -1,14 +1,256 @@
-// RustCatch IDM-Style Video Floating Bar (UI-09):
-// Anchors a clean floating bar to the largest visible <video> in the viewport
-// without relying on <video> mouseenter (which is blocked by transparent player overlays
-// on YouTube Watch/Shorts, Bilibili, etc.).
+// RustCatch IDM-Style Video Floating Bar + Quality Dropdown (UI-09):
+// Anchors a floating bar to the largest visible <video> (including Shadow DOM / <bwp-video> /
+// Weibo poster wraps) and pops an IDM-style resolution picker on click.
 (() => {
   const BAR_ID = "rustcatch-idm-floating-bar";
+  const MENU_ID = "rustcatch-idm-quality-menu";
   const dismissedUrls = new Set();
+  const PRESET_OPTIONS = [
+    { label: "★ 最高画质 (自动最佳)", maxHeight: null, formatId: null, audioOnly: false },
+    { label: "4K 超清 (2160p 上限)", maxHeight: 2160, formatId: null, audioOnly: false },
+    { label: "2K 高清 (1440p 上限)", maxHeight: 1440, formatId: null, audioOnly: false },
+    { label: "1080p 全高清", maxHeight: 1080, formatId: null, audioOnly: false },
+    { label: "720p 高清", maxHeight: 720, formatId: null, audioOnly: false },
+    { label: "480p 标清", maxHeight: 480, formatId: null, audioOnly: false },
+    { label: "360p 流畅", maxHeight: 360, formatId: null, audioOnly: false },
+    { label: "仅音频 (最佳音质)", maxHeight: null, formatId: null, audioOnly: true }
+  ];
+
   let lastPageUrl = location.href;
   let barEl = null;
+  let menuEl = null;
   let dlBtn = null;
   let statusResetTimer = null;
+  let menuOpen = false;
+  let cachedFormatsUrl = null;
+  let cachedFormats = null;
+  let probeStatusText = "";
+  let probeSeq = 0;
+
+  function triggerDownload(meta, qualityOpt) {
+    closeMenu();
+    if (statusResetTimer) {
+      clearTimeout(statusResetTimer);
+      statusResetTimer = null;
+    }
+    dlBtn.textContent = "正在唤起 RustCatch...";
+    dlBtn.title = "";
+    dlBtn.style.background = "#1b6ac9";
+    chrome.runtime.sendMessage(
+      {
+        type: "rustcatch.download_video",
+        srcUrl: meta ? meta.srcUrl : null,
+        videoPageUrl: meta ? meta.videoPageUrl : null,
+        pageUrl: location.href,
+        title: document.title || "",
+        promptDialog: true,
+        maxHeight: qualityOpt ? qualityOpt.maxHeight : null,
+        formatId: qualityOpt ? qualityOpt.formatId : null,
+        audioOnly: Boolean(qualityOpt && qualityOpt.audioOnly),
+        qualityLabel: qualityOpt ? qualityOpt.label : null
+      },
+      (res) => {
+        if (chrome.runtime.lastError || !res || !res.ok) {
+          const reason =
+            (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+            (res && res.error) ||
+            "请先在 RustCatch 注册扩展 ID";
+          dlBtn.textContent = "请先在 RustCatch 注册插件";
+          dlBtn.title = reason;
+          dlBtn.style.background = "#c53030";
+        } else if (res.prompted) {
+          dlBtn.textContent = "已弹出下载框 ✓";
+          dlBtn.style.background = "#1e7e34";
+        } else {
+          dlBtn.textContent = "已加入下载队列 ✓";
+          dlBtn.style.background = "#1e7e34";
+        }
+        statusResetTimer = setTimeout(() => {
+          dlBtn.textContent = "↓ 用 RustCatch 下载 ▾";
+          dlBtn.style.background = "#1b6ac9";
+        }, 2400);
+      }
+    );
+  }
+
+  function ensureMenu() {
+    if (menuEl && document.documentElement && document.documentElement.contains(menuEl)) {
+      return menuEl;
+    }
+    menuEl = document.createElement("div");
+    menuEl.id = MENU_ID;
+    Object.assign(menuEl.style, {
+      position: "fixed",
+      zIndex: "2147483647",
+      display: "none",
+      flexDirection: "column",
+      minWidth: "240px",
+      maxWidth: "320px",
+      maxHeight: "340px",
+      overflowY: "auto",
+      padding: "4px",
+      background: "#ffffff",
+      border: "1px solid #0f4c96",
+      borderRadius: "6px",
+      boxShadow: "0 6px 22px rgba(0, 0, 0, 0.28)",
+      fontFamily: "system-ui, -apple-system, 'Segoe UI', sans-serif",
+      fontSize: "12px",
+      color: "#1a202c",
+      pointerEvents: "auto"
+    });
+    (document.documentElement || document.body).appendChild(menuEl);
+    return menuEl;
+  }
+
+  function closeMenu() {
+    menuOpen = false;
+    if (menuEl) {
+      menuEl.style.display = "none";
+    }
+  }
+
+  function renderMenuItems(meta) {
+    const menu = ensureMenu();
+    while (menu.firstChild) {
+      menu.removeChild(menu.firstChild);
+    }
+
+    const header = document.createElement("div");
+    header.textContent = probeStatusText || "选择下载分辨率";
+    Object.assign(header.style, {
+      padding: "5px 8px",
+      fontSize: "11px",
+      color: "#4a5568",
+      borderBottom: "1px solid #e2e8f0",
+      marginBottom: "3px"
+    });
+    menu.appendChild(header);
+
+    const bestItem = createMenuButton(PRESET_OPTIONS[0], () => triggerDownload(meta, PRESET_OPTIONS[0]));
+    menu.appendChild(bestItem);
+
+    const sep = document.createElement("div");
+    Object.assign(sep.style, { height: "1px", background: "#edf2f7", margin: "3px 0" });
+    menu.appendChild(sep);
+
+    const list =
+      cachedFormatsUrl === (meta.videoPageUrl || location.href) &&
+      Array.isArray(cachedFormats) &&
+      cachedFormats.length > 0
+        ? cachedFormats.map((f) => ({
+            label: f.label,
+            maxHeight: f.height || null,
+            formatId: f.format_id || null,
+            audioOnly: Boolean(f.is_audio_only)
+          }))
+        : PRESET_OPTIONS.slice(1);
+
+    for (const opt of list) {
+      menu.appendChild(createMenuButton(opt, () => triggerDownload(meta, opt)));
+    }
+  }
+
+  function createMenuButton(opt, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = opt.label;
+    Object.assign(btn.style, {
+      display: "block",
+      width: "100%",
+      textAlign: "left",
+      padding: "6px 9px",
+      background: "transparent",
+      color: "#1a202c",
+      border: "none",
+      borderRadius: "4px",
+      fontSize: "12px",
+      fontWeight: opt.maxHeight === null && !opt.audioOnly ? "600" : "500",
+      cursor: "pointer",
+      whiteSpace: "nowrap",
+      overflow: "hidden",
+      textOverflow: "ellipsis"
+    });
+    btn.addEventListener("mouseenter", () => {
+      btn.style.background = "#ebf4ff";
+      btn.style.color = "#0f4c96";
+    });
+    btn.addEventListener("mouseleave", () => {
+      btn.style.background = "transparent";
+      btn.style.color = "#1a202c";
+    });
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClick();
+    });
+    return btn;
+  }
+
+  function positionMenu() {
+    if (!barEl || !menuEl || !menuOpen) return;
+    const barRect = barEl.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const menuW = Math.min(300, Math.max(240, menuEl.offsetWidth || 250));
+    const left = Math.max(8, Math.min(barRect.left, vw - menuW - 8));
+    const spaceBelow = vh - barRect.bottom - 12;
+    if (spaceBelow >= 200 || spaceBelow >= barRect.top) {
+      menuEl.style.top = `${Math.round(barRect.bottom + 4)}px`;
+    } else {
+      const estH = Math.min(320, menuEl.offsetHeight || 260);
+      menuEl.style.top = `${Math.max(8, Math.round(barRect.top - estH - 4))}px`;
+    }
+    menuEl.style.left = `${Math.round(left)}px`;
+  }
+
+  function openMenuWithProbe(meta) {
+    const targetPage = meta.videoPageUrl || location.href;
+    menuOpen = true;
+    const hasFreshFormats =
+      cachedFormatsUrl === targetPage && Array.isArray(cachedFormats) && cachedFormats.length > 0;
+    probeStatusText = hasFreshFormats
+      ? `已获取 ${cachedFormats.length} 档真实清晰度（点击即可下载）`
+      : "正在探测可用分辨率（下方预设可直接点选）...";
+
+    const menu = ensureMenu();
+    renderMenuItems(meta);
+    menu.style.display = "flex";
+    positionMenu();
+
+    if (hasFreshFormats) return;
+    const mySeq = ++probeSeq;
+    chrome.runtime.sendMessage(
+      {
+        type: "rustcatch.probe_formats",
+        pageUrl: location.href,
+        videoPageUrl: meta.videoPageUrl || null
+      },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          if (mySeq === probeSeq && menuOpen) {
+            probeStatusText = "预设分辨率（未连接或站点受限）";
+            renderMenuItems(meta);
+            positionMenu();
+          }
+          return;
+        }
+        if (mySeq !== probeSeq) return;
+        if (res && res.ok && Array.isArray(res.formats) && res.formats.length > 0) {
+          cachedFormatsUrl = targetPage;
+          cachedFormats = res.formats;
+          probeStatusText = `已获取 ${res.formats.length} 档真实清晰度`;
+        } else {
+          probeStatusText = (res && res.error)
+            ? `预设分辨率（探测提示: ${String(res.error).slice(0, 28)}）`
+            : "选择预设分辨率";
+        }
+        if (menuOpen) {
+          renderMenuItems(meta);
+          positionMenu();
+        }
+      }
+    );
+  }
 
   function ensureBar() {
     if (barEl && document.documentElement && document.documentElement.contains(barEl)) {
@@ -34,7 +276,7 @@
 
     dlBtn = document.createElement("button");
     dlBtn.type = "button";
-    dlBtn.textContent = "↓ 用 RustCatch 下载";
+    dlBtn.textContent = "↓ 用 RustCatch 下载 ▾";
     Object.assign(dlBtn.style, {
       padding: "4px 9px",
       background: "#1b6ac9",
@@ -68,51 +310,20 @@
       ev.preventDefault();
       ev.stopPropagation();
       dismissedUrls.add(location.href);
+      closeMenu();
       barEl.style.display = "none";
     });
 
     dlBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
+      if (menuOpen) {
+        closeMenu();
+        return;
+      }
       const targetEl = findBestVisibleVideo();
       const meta = extractVideoMetadata(targetEl);
-      if (statusResetTimer) {
-        clearTimeout(statusResetTimer);
-        statusResetTimer = null;
-      }
-      dlBtn.textContent = "正在唤起 RustCatch...";
-      dlBtn.style.background = "#1b6ac9";
-      chrome.runtime.sendMessage(
-        {
-          type: "rustcatch.download_video",
-          srcUrl: meta.srcUrl,
-          videoPageUrl: meta.videoPageUrl,
-          pageUrl: location.href,
-          title: document.title || "",
-          promptDialog: true
-        },
-        (res) => {
-          if (chrome.runtime.lastError || !res || !res.ok) {
-            const reason =
-              (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
-              (res && res.error) ||
-              "请先在 RustCatch 注册扩展 ID";
-            dlBtn.textContent = "请先在 RustCatch 注册插件";
-            dlBtn.title = reason;
-            dlBtn.style.background = "#c53030";
-          } else if (res.prompted) {
-            dlBtn.textContent = "已弹出下载框 ✓";
-            dlBtn.style.background = "#1e7e34";
-          } else {
-            dlBtn.textContent = "已加入下载队列 ✓";
-            dlBtn.style.background = "#1e7e34";
-          }
-          statusResetTimer = setTimeout(() => {
-            dlBtn.textContent = "↓ 用 RustCatch 下载";
-            dlBtn.style.background = "#1b6ac9";
-          }, 2200);
-        }
-      );
+      openMenuWithProbe(meta);
     });
 
     barEl.appendChild(dlBtn);
@@ -208,27 +419,55 @@
   function updateFloatingBar() {
     if (location.href !== lastPageUrl) {
       lastPageUrl = location.href;
+      cachedFormatsUrl = null;
+      cachedFormats = null;
+      closeMenu();
     }
     if (!document.documentElement) return;
     if (document.fullscreenElement || dismissedUrls.has(location.href)) {
+      closeMenu();
       if (barEl) barEl.style.display = "none";
       return;
     }
     const video = findBestVisibleVideo();
     if (!video) {
+      closeMenu();
       if (barEl) barEl.style.display = "none";
       return;
     }
     const bar = ensureBar();
     const rect = video.getBoundingClientRect();
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
-    const barWidth = 178;
+    const barWidth = 192;
     const top = Math.max(8, Math.min(rect.top + 8, (window.innerHeight || 720) - 40));
     const left = Math.max(8, Math.min(rect.right - barWidth - 8, vw - barWidth - 8));
     bar.style.top = `${Math.round(top)}px`;
     bar.style.left = `${Math.round(left)}px`;
     bar.style.display = "inline-flex";
+    if (menuOpen) {
+      positionMenu();
+    }
   }
+
+  document.addEventListener(
+    "click",
+    (ev) => {
+      if (!menuOpen) return;
+      if (
+        (menuEl && menuEl.contains(ev.target)) ||
+        (barEl && barEl.contains(ev.target))
+      ) {
+        return;
+      }
+      closeMenu();
+    },
+    true
+  );
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && menuOpen) {
+      closeMenu();
+    }
+  });
 
   updateFloatingBar();
   const obs = new MutationObserver(updateFloatingBar);

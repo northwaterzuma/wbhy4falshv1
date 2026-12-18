@@ -156,6 +156,12 @@ pub enum TaskSubcmd {
         #[arg(long, value_parser = ["auto", "native", "ftp", "ytdlp"])]
         engine: Option<String>,
         #[arg(long)]
+        max_height: Option<u32>,
+        #[arg(long)]
+        format_id: Option<String>,
+        #[arg(long)]
+        audio_only: bool,
+        #[arg(long)]
         queued: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -235,6 +241,8 @@ pub struct MediaCmd {
 pub enum MediaSubcmd {
     /// Inspect URL routing and suggested media metadata
     Inspect { url: String },
+    /// Probe available video resolutions and audio-only streams via yt-dlp
+    Formats { url: String },
 }
 
 #[derive(Debug, Args)]
@@ -491,6 +499,12 @@ pub enum UiSubcmd {
         filename: Option<String>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        #[arg(long)]
+        max_height: Option<u32>,
+        #[arg(long)]
+        format_id: Option<String>,
+        #[arg(long)]
+        audio_only: bool,
     },
     /// Close any currently open GUI dialog
     CloseDialog,
@@ -1273,6 +1287,9 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 queue,
                 connections,
                 engine,
+                max_height,
+                format_id,
+                audio_only,
                 queued,
                 idempotency_key,
                 wait,
@@ -1288,6 +1305,9 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                         "queue": queue,
                         "connections": connections,
                         "engine": engine,
+                        "max_height": max_height,
+                        "format_id": format_id,
+                        "audio_only": audio_only,
                         "start_now": !queued,
                         "idempotency_key": idempotency_key,
                     }),
@@ -1419,6 +1439,14 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
         },
         Commands::Media(m) => match &m.action {
             MediaSubcmd::Inspect { url } => call("media.inspect", serde_json::json!({ "url": url })),
+            MediaSubcmd::Formats { url } => ensure_service_and_send(
+                data_dir,
+                log_dir,
+                "media.formats",
+                serde_json::json!({ "url": url }),
+                cli.timeout_ms.max(30_000),
+                cli.no_autostart,
+            ),
         },
         Commands::Batch(b) => match &b.action {
             BatchSubcmd::Add {
@@ -1681,12 +1709,18 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 url,
                 filename,
                 out_dir,
+                max_height,
+                format_id,
+                audio_only,
             } => call(
                 "ui.prompt_download",
                 serde_json::json!({
                     "url": url,
                     "filename": filename,
                     "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "max_height": max_height,
+                    "format_id": format_id,
+                    "audio_only": audio_only,
                     "source": "cli",
                     "force_dialog": true,
                 }),

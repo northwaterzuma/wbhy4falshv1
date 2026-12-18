@@ -335,6 +335,8 @@ fn nmhost_forwards_committed_handoff_and_task_add_to_real_core_ipc() {
                 "directory_policy": "category_default",
                 "file_name_hint": "download.bin"
             },
+            "max_height": 720,
+            "quality_label": "720p 高清",
             "prompt_dialog": true
         }),
     );
@@ -342,6 +344,20 @@ fn nmhost_forwards_committed_handoff_and_task_add_to_real_core_ipc() {
     assert_eq!(prompt_add.data.as_ref().unwrap()["prompted_dialog"], true);
     let ui_st = ControlIpcClient::send_request(&data_dir, "ui.status", json!({}), 2000).unwrap();
     assert_eq!(ui_st.data.as_ref().unwrap()["open_dialog"], "DownloadInfo");
+
+    // Empty media.formats url must cleanly reject with InvalidRequest
+    let bad_fmt = send_frame(
+        &mut session,
+        "media.formats",
+        "fmt-bad",
+        "idem-fmt-bad",
+        json!({ "url": "" }),
+    );
+    assert_eq!(bad_fmt.status, ResponseStatus::Error);
+    assert_eq!(
+        bad_fmt.error.unwrap().code,
+        mdm_ipc::ErrorCode::InvalidRequest
+    );
 
     let stop = ControlIpcClient::send_request(&data_dir, "daemon.stop", json!({}), 2000).unwrap();
     assert!(stop.ok);

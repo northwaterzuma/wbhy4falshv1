@@ -124,6 +124,41 @@ impl RustCatchDesktopApp {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
         for call in calls {
+            if call.request.command == "media.formats" {
+                let Some(url) = call
+                    .request
+                    .args
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    let _ = call.reply_tx.send(IpcResponse::err(
+                        2,
+                        ErrorCode::InvalidRequest,
+                        "Missing 'url'",
+                    ));
+                    continue;
+                };
+                let worker = self.worker.clone();
+                let net_mode = self.network_mode.clone();
+                let proxy = self.proxy_url.clone();
+                let cookies = self.ytdlp_cookies_file.clone();
+                std::thread::spawn(move || {
+                    let resp = match worker.probe_media_formats_blocking(
+                        &url,
+                        &net_mode,
+                        proxy.as_deref(),
+                        cookies.as_deref(),
+                    ) {
+                        Ok(res) => IpcResponse::ok(serde_json::to_value(res).unwrap_or_default()),
+                        Err(err) => IpcResponse::err(10, ErrorCode::NetworkError, err),
+                    };
+                    let _ = call.reply_tx.send(resp);
+                });
+                continue;
+            }
             let (resp, should_shutdown) = self.handle_ipc_request(&call.request);
             let _ = call.reply_tx.send(resp);
             if should_shutdown {
@@ -148,6 +183,7 @@ impl RustCatchDesktopApp {
             "task.remove" => (self.ipc_task_remove(args), false),
             "task.delete_files" => (self.ipc_task_delete_files(args), false),
             "media.inspect" => (self.ipc_media_inspect(args), false),
+            "media.formats" => (self.ipc_media_formats(args), false),
             "batch.add" => (self.ipc_batch_add(args), false),
             "batch.export" => {
                 let tasks: Vec<TaskRecord> = self.coordinator.tasks.values().cloned().collect();
@@ -369,9 +405,37 @@ impl RustCatchDesktopApp {
             Err(r) => return r,
         };
 
+        let max_height = args
+            .get("max_height")
+            .and_then(|v| v.as_u64())
+            .map(|h| h as u32)
+            .filter(|&h| h >= 144);
+        let format_id = args
+            .get("format_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let audio_only = args
+            .get("audio_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         let yt_identity = extract_youtube_identity(raw_url);
         let media_id = yt_identity.as_ref().map(|(_, id)| id.clone());
-        let media_intent = media_id.as_ref().map(|_| default_media_intent());
+        let has_explicit_quality =
+            max_height.is_some() || format_id.is_some() || audio_only;
+        let prelim_routed = select_download_engine(raw_url, None, engine_mode);
+        let media_intent = if media_id.is_some() || has_explicit_quality || prelim_routed == "ytdlp"
+        {
+            Some(crate::ui::build_media_intent_from_selection(
+                max_height,
+                format_id.as_deref(),
+                audio_only,
+            ))
+        } else {
+            None
+        };
         let routed_engine = select_download_engine(raw_url, media_intent.as_ref(), engine_mode);
         let is_media_site = media_id.is_some() || routed_engine == "ytdlp";
 
@@ -381,7 +445,14 @@ impl RustCatchDesktopApp {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| infer_filename_for_url(&parsed, media_id.as_deref(), is_media_site));
+            .unwrap_or_else(|| {
+                let mut base =
+                    infer_filename_for_url(&parsed, media_id.as_deref(), is_media_site);
+                if audio_only && let Some((stem, _)) = base.rsplit_once('.') {
+                    base = format!("{}.m4a", stem);
+                }
+                base
+            });
 
         if let Err(err) = sanitize_file_name(&file_name) {
             return err_response(err);
@@ -464,7 +535,7 @@ impl RustCatchDesktopApp {
         } else if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
             rec.category = crate::model::infer_category_with_rules(
                 &file_name,
-                is_media_site,
+                is_media_site && !audio_only,
                 &self.category_rules,
             );
         }
@@ -824,6 +895,24 @@ impl RustCatchDesktopApp {
             "suggested_filename": suggested,
             "media_intent": intent,
         }))
+    }
+
+    fn ipc_media_formats(&self, args: &serde_json::Value) -> IpcResponse {
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        if raw_url.is_empty() {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        }
+        match self.worker.probe_media_formats_blocking(
+            raw_url,
+            &self.network_mode,
+            self.proxy_url.as_deref(),
+            self.ytdlp_cookies_file.as_deref(),
+        ) {
+            Ok(res) => IpcResponse::ok(serde_json::to_value(res).unwrap_or_default()),
+            Err(err) => IpcResponse::err(10, ErrorCode::NetworkError, err),
+        }
     }
 
     fn ipc_batch_add(&mut self, args: &serde_json::Value) -> IpcResponse {
@@ -1621,11 +1710,26 @@ impl RustCatchDesktopApp {
             .get("source")
             .and_then(|v| v.as_str())
             .or(Some("外部调起"));
-        match self.prompt_download_dialog(
+        let max_height = args
+            .get("max_height")
+            .and_then(|v| v.as_u64())
+            .map(|h| h as u32)
+            .filter(|&h| h >= 144);
+        let format_id = args.get("format_id").and_then(|v| v.as_str());
+        let audio_only = args
+            .get("audio_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let quality_label = args.get("quality_label").and_then(|v| v.as_str());
+        match self.prompt_download_dialog_with_quality(
             raw_url,
             filename_override,
             out_dir_override,
             source_label,
+            max_height,
+            format_id,
+            audio_only,
+            quality_label,
         ) {
             Ok(data) => IpcResponse::ok(data),
             Err(err) => err_response(err),

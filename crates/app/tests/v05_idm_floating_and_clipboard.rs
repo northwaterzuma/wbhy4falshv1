@@ -228,3 +228,79 @@ fn windows_explorer_select_arg_handles_spaces_verbatim_and_slashes() {
         r#"/select,"C:\dowload test\Downloads\youtube_8Gz7ZraVEqI.webm""#
     );
 }
+
+#[test]
+fn parse_ytdlp_formats_json_groups_tiers_skips_storyboard_and_picks_audio() {
+    use mdm_app::runner::parse_ytdlp_formats_json;
+
+    let sample = r#"{
+        "title": "Test Video",
+        "duration": 100,
+        "formats": [
+            {"format_id": "sb0", "ext": "mhtml", "vcodec": "none", "acodec": "none"},
+            {"format_id": "137", "ext": "mp4", "height": 1080, "fps": 30, "vcodec": "avc1.640028", "acodec": "none", "tbr": 3200.0},
+            {"format_id": "248", "ext": "webm", "height": 1080, "fps": 30, "vcodec": "vp9", "acodec": "none", "tbr": 2200.0},
+            {"format_id": "299", "ext": "mp4", "height": 1080, "fps": 60, "vcodec": "avc1.64002a", "acodec": "none", "tbr": 4800.0},
+            {"format_id": "22", "ext": "mp4", "height": 720, "fps": 30, "vcodec": "avc1.64001F", "acodec": "mp4a.40.2", "tbr": 1200.0, "filesize": 15728640},
+            {"format_id": "251", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160.0, "tbr": 160.0}
+        ]
+    }"#;
+    let parsed = parse_ytdlp_formats_json(sample).unwrap();
+    assert_eq!(parsed.title.as_deref(), Some("Test Video"));
+    assert_eq!(parsed.formats.len(), 4);
+    assert_eq!(parsed.formats[0].format_id, "299");
+    assert_eq!(parsed.formats[0].height, Some(1080));
+    assert_eq!(parsed.formats[0].fps, Some(60));
+    assert_eq!(parsed.formats[1].format_id, "137");
+    assert_eq!(parsed.formats[2].format_id, "22");
+    assert!(parsed.formats[2].label.contains("~15.0 MB"));
+    assert!(parsed.formats[3].is_audio_only);
+    assert_eq!(parsed.formats[3].format_id, "251");
+    assert!(parsed.formats[3].label.contains("仅音频"));
+}
+
+#[test]
+fn format_expr_and_prompt_download_honor_resolution_and_audio_only_selection() {
+    use mdm_app::runner::format_expr;
+    use mdm_app::ui::build_media_intent_from_selection;
+
+    assert_eq!(format_expr(None), "bv*+ba/b");
+    let cap_1080 = build_media_intent_from_selection(Some(1080), None, false);
+    assert_eq!(
+        format_expr(Some(&cap_1080)),
+        "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
+    );
+    let exact_fmt = build_media_intent_from_selection(Some(1080), Some("137"), false);
+    assert_eq!(format_expr(Some(&exact_fmt)), "137+ba/137");
+    let audio_only = build_media_intent_from_selection(None, None, true);
+    assert_eq!(format_expr(Some(&audio_only)), "ba/b");
+
+    let dir = temp_dir("rustcatch-v06-quality-prompt");
+    let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    let (r1, _) = app.handle_ipc_request(&ipc_req(
+        "ui.prompt_download",
+        serde_json::json!({
+            "url": "https://www.bilibili.com/video/BV1cckXzrEo9?t=0.0",
+            "max_height": 720,
+            "quality_label": "720p 高清"
+        }),
+    ));
+    assert!(r1.ok);
+    let d1 = r1.data.unwrap();
+    assert_eq!(d1["quality_mode"], "720");
+    assert_eq!(d1["quality_label"], "720p 高清");
+    assert_eq!(app.pending_quality_mode, "720");
+
+    let (r2, _) = app.handle_ipc_request(&ipc_req(
+        "ui.prompt_download",
+        serde_json::json!({
+            "url": "https://www.youtube.com/shorts/zEYbS2DuGQ4?feature=share",
+            "audio_only": true
+        }),
+    ));
+    assert!(r2.ok);
+    let d2 = r2.data.unwrap();
+    assert_eq!(d2["quality_mode"], "audio");
+    assert_eq!(d2["filename"], "youtube_zEYbS2DuGQ4.m4a");
+    assert_eq!(d2["category"], "音乐 (Music)");
+}

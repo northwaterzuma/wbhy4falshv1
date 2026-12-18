@@ -87,7 +87,17 @@ pub fn build_ytdlp_command_with_options(
         page_url.to_string(),
     ]);
 
-    let clean_env = vec![
+    let clean_env = build_ytdlp_clean_env(deno_bin);
+
+    Ok(ControlledCommandSpec {
+        executable: ytdlp_bin.to_string_lossy().to_string(),
+        args,
+        clean_env,
+    })
+}
+
+fn build_ytdlp_clean_env(deno_bin: &Path) -> Vec<(String, String)> {
+    vec![
         (
             "DENO_INSTALL_ROOT".to_string(),
             deno_bin
@@ -99,12 +109,62 @@ pub fn build_ytdlp_command_with_options(
         ("NO_COLOR".to_string(), "1".to_string()),
         ("PYTHONUTF8".to_string(), "1".to_string()),
         ("PYTHONIOENCODING".to_string(), "utf-8:replace".to_string()),
-    ];
+    ]
+}
 
+/// Constructs a hardened non-downloading `yt-dlp --dump-single-json` argv invocation to probe resolutions.
+pub fn build_ytdlp_probe_command(
+    ytdlp_bin: &Path,
+    deno_bin: &Path,
+    options: YtdlpCommandOptions<'_>,
+    page_url: &str,
+) -> Result<ControlledCommandSpec, ErrorDetail> {
+    if page_url.starts_with('-')
+        || !(page_url.starts_with("https://") || page_url.starts_with("http://"))
+    {
+        return Err(ErrorDetail {
+            code: ErrorCode::InvalidRequest,
+            message: "Invalid or unsafe media page URL".to_string(),
+            retryable: false,
+            retry_after_ms: None,
+        });
+    }
+    let mut args = vec![
+        "--ignore-config".to_string(),
+        "--no-playlist".to_string(),
+        "--dump-single-json".to_string(),
+        "--no-warnings".to_string(),
+        "--skip-download".to_string(),
+    ];
+    if let Some(proxy_val) = options.proxy_arg {
+        args.push("--proxy".to_string());
+        args.push(proxy_val.to_string());
+    }
+    if let Some(cookies_path) = options.cookies_file {
+        let trimmed = cookies_path.to_string_lossy().trim().to_string();
+        if trimmed.starts_with('-') {
+            return Err(ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: "Invalid cookies file path".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if !trimmed.is_empty() {
+            args.push("--cookies".to_string());
+            args.push(trimmed);
+        }
+    }
+    args.extend([
+        "--js-runtimes".to_string(),
+        format!("deno:{}", deno_bin.to_string_lossy()),
+        "--".to_string(),
+        page_url.to_string(),
+    ]);
     Ok(ControlledCommandSpec {
         executable: ytdlp_bin.to_string_lossy().to_string(),
         args,
-        clean_env,
+        clean_env: build_ytdlp_clean_env(deno_bin),
     })
 }
 

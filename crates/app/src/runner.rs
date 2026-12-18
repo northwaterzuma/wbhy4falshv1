@@ -16,9 +16,10 @@ use mdm_engine::{
 use mdm_ipc::{ErrorCode, ErrorDetail, MediaIntent, MediaKind};
 use mdm_tools::{
     ComponentLockManifest, ComponentVerificationCache, YtdlpCommandOptions,
-    build_ytdlp_command_with_options, classify_ytdlp_stderr, extract_weibo_visitor_target,
-    parse_ytdlp_progress_line,
+    build_ytdlp_command_with_options, build_ytdlp_probe_command, classify_ytdlp_stderr,
+    extract_weibo_visitor_target, parse_ytdlp_progress_line,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 use url::Url;
 
 const COMPONENT_LOCK_JSON: &str = include_str!("../../../COMPONENT_LOCK.json");
@@ -165,6 +167,30 @@ impl WorkerEventSender {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaFormatOption {
+    pub label: String,
+    pub format_id: String,
+    pub height: Option<u32>,
+    pub fps: Option<u32>,
+    pub ext: String,
+    pub vcodec: Option<String>,
+    pub acodec: Option<String>,
+    pub filesize_bytes: Option<u64>,
+    pub has_audio: bool,
+    pub is_audio_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MediaProbeResult {
+    pub title: Option<String>,
+    pub duration_sec: Option<u64>,
+    pub cached: bool,
+    pub formats: Vec<MediaFormatOption>,
+}
+
+const FORMAT_PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
+
 #[derive(Clone)]
 pub struct WorkerHandle {
     state: Arc<(Mutex<DispatcherState>, Condvar)>,
@@ -172,6 +198,8 @@ pub struct WorkerHandle {
     rate_limiter: SharedRateLimiter,
     rate_limit_bps: Arc<AtomicU64>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
+    component_cache: Arc<ComponentVerificationCache>,
+    format_probe_cache: Arc<Mutex<HashMap<String, (Instant, MediaProbeResult)>>>,
 }
 
 impl WorkerHandle {
@@ -249,6 +277,70 @@ impl WorkerHandle {
                 timeout_ms,
             )
             .await;
+            let _ = tx.send(res);
+            if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
+                cb();
+            }
+        });
+        rx
+    }
+
+    pub fn probe_media_formats_blocking(
+        &self,
+        url: &str,
+        network_mode: &str,
+        proxy_url: Option<&str>,
+        cookies_file: Option<&str>,
+    ) -> Result<MediaProbeResult, String> {
+        let trimmed = url.trim();
+        let normalized_net = normalize_network_mode(network_mode);
+        let cache_key = format!(
+            "{}|{}|{}",
+            trimmed,
+            normalized_net,
+            proxy_url.unwrap_or("").trim()
+        );
+        if let Ok(mut guard) = self.format_probe_cache.lock() {
+            if let Some((ts, cached_res)) = guard.get(&cache_key)
+                && ts.elapsed() < FORMAT_PROBE_CACHE_TTL
+            {
+                let mut hit = cached_res.clone();
+                hit.cached = true;
+                return Ok(hit);
+            }
+            guard.retain(|_, (ts, _)| ts.elapsed() < FORMAT_PROBE_CACHE_TTL);
+        }
+
+        let res = probe_media_formats_with_locked_ytdlp(
+            trimmed,
+            &normalized_net,
+            proxy_url,
+            cookies_file,
+            &self.component_cache,
+        )?;
+        if let Ok(mut guard) = self.format_probe_cache.lock() {
+            guard.insert(cache_key, (Instant::now(), res.clone()));
+        }
+        Ok(res)
+    }
+
+    pub fn spawn_media_formats_probe(
+        &self,
+        url: String,
+        network_mode: String,
+        proxy_url: Option<String>,
+        cookies_file: Option<String>,
+    ) -> Receiver<Result<MediaProbeResult, String>> {
+        let (tx, rx) = mpsc::channel();
+        let handle = self.clone();
+        let wake_cb = Arc::clone(&self.event_tx.wake_cb);
+        thread::spawn(move || {
+            let res = handle.probe_media_formats_blocking(
+                &url,
+                &network_mode,
+                proxy_url.as_deref(),
+                cookies_file.as_deref(),
+            );
             let _ = tx.send(res);
             if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
                 cb();
@@ -482,6 +574,8 @@ pub fn spawn_worker_with_config(
             rate_limiter,
             rate_limit_bps,
             tokio_rt,
+            component_cache: cache,
+            format_probe_cache: Arc::new(Mutex::new(HashMap::new())),
         },
         event_rx,
     )
@@ -533,13 +627,430 @@ fn component_path(manifest: &ComponentLockManifest, root: &Path, id: &str) -> Op
         .map(|relative| root.join(relative))
 }
 
-fn format_expr(intent: Option<&MediaIntent>) -> &'static str {
-    match intent.map(|intent| intent.kind) {
-        Some(MediaKind::AudioOnly) => "ba/b",
-        Some(MediaKind::VideoOnly) => "bv*/b",
-        Some(MediaKind::SubtitlesOnly) => "sub",
-        _ => "bv*+ba/b",
+pub fn format_expr(intent: Option<&MediaIntent>) -> String {
+    let Some(intent) = intent else {
+        return "bv*+ba/b".to_string();
+    };
+    let clean_ids: Vec<String> = intent
+        .selected_format_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+        })
+        .map(str::to_string)
+        .collect();
+    if !clean_ids.is_empty() {
+        return match intent.kind {
+            MediaKind::AudioOnly => clean_ids.join("+"),
+            MediaKind::VideoOnly => clean_ids.join("+"),
+            _ if clean_ids.len() == 1 => {
+                let fid = &clean_ids[0];
+                format!("{}+ba/{}", fid, fid)
+            }
+            _ => clean_ids.join("+"),
+        };
     }
+    match intent.kind {
+        MediaKind::AudioOnly => "ba/b".to_string(),
+        MediaKind::VideoOnly => match intent.max_height {
+            Some(h) => format!("bv*[height<={h}]/b[height<={h}]"),
+            None => "bv*/b".to_string(),
+        },
+        MediaKind::SubtitlesOnly => "sub".to_string(),
+        _ => match intent.max_height {
+            Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
+            None => "bv*+ba/b".to_string(),
+        },
+    }
+}
+
+fn short_codec_name(raw: Option<&str>) -> String {
+    let c = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if c.starts_with("avc") || c.contains("h264") {
+        "h264".to_string()
+    } else if c.starts_with("av01") || c == "av1" {
+        "av1".to_string()
+    } else if c.starts_with("hev") || c.starts_with("hvc") || c.contains("265") {
+        "hevc".to_string()
+    } else if c.starts_with("vp9") {
+        "vp9".to_string()
+    } else if c.starts_with("mp4a") || c == "aac" {
+        "aac".to_string()
+    } else if c.starts_with("opus") {
+        "opus".to_string()
+    } else {
+        c
+    }
+}
+
+fn format_approx_size(bytes: Option<u64>) -> Option<String> {
+    let b = bytes?;
+    if b == 0 {
+        return None;
+    }
+    if b >= 1024 * 1024 * 1024 {
+        Some(format!("~{:.2} GB", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+    } else {
+        Some(format!("~{:.1} MB", b as f64 / (1024.0 * 1024.0)))
+    }
+}
+
+pub fn parse_ytdlp_formats_json(raw_json: &str) -> Result<MediaProbeResult, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析 yt-dlp 格式 JSON 失败: {}", e))?;
+    let title = root
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let duration_sec = root
+        .get("duration")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)));
+
+    let arr = root
+        .get("formats")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "yt-dlp 未返回 formats 列表".to_string())?;
+
+    struct RawCandidate {
+        opt: MediaFormatOption,
+        score: u64,
+        high_fps: bool,
+    }
+
+    let mut video_tiers: HashMap<(u32, bool), RawCandidate> = HashMap::new();
+    let mut best_audio: Option<(RawCandidate, u64)> = None;
+
+    for item in arr {
+        let Some(fid) = item
+            .get("format_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ext = item
+            .get("ext")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mp4")
+            .trim()
+            .to_ascii_lowercase();
+        if ext == "mhtml" || ext == "jpg" || ext == "png" || ext == "webp" {
+            continue;
+        }
+        let vcodec = item
+            .get("vcodec")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string);
+        let acodec = item
+            .get("acodec")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .map(str::to_string);
+        let has_video = vcodec
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("none"));
+        let has_audio = acodec
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && !a.eq_ignore_ascii_case("none"));
+        if !has_video && !has_audio {
+            continue;
+        }
+        let height = item
+            .get("height")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+            .map(|h| h as u32)
+            .filter(|&h| h >= 144);
+        let fps = item
+            .get("fps")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+            .map(|f| f as u32)
+            .filter(|&f| f > 0);
+        let tbr = item
+            .get("tbr")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let abr = item
+            .get("abr")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(tbr);
+        let explicit_size = item
+            .get("filesize")
+            .or_else(|| item.get("filesize_approx"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+            .filter(|&s| s > 0);
+        let filesize_bytes = explicit_size.or_else(|| {
+            if let Some(dur) = duration_sec
+                && dur > 0
+                && tbr > 1.0
+            {
+                Some(((tbr * 1000.0 / 8.0) * dur as f64) as u64)
+            } else {
+                None
+            }
+        });
+
+        if has_video && let Some(h) = height {
+            let high_fps = fps.unwrap_or(30) >= 50;
+            let codec_short = short_codec_name(vcodec.as_deref());
+            let mut rank = (tbr * 10.0) as u64;
+            if ext == "mp4" || ext == "webm" {
+                rank = rank.saturating_add(20_000);
+            }
+            if matches!(codec_short.as_str(), "h264" | "av1" | "vp9" | "hevc") {
+                rank = rank.saturating_add(10_000);
+            }
+            if codec_short == "h264" {
+                rank = rank.saturating_add(2_000);
+            }
+            if has_audio {
+                rank = rank.saturating_add(500);
+            }
+
+            let mut parts = vec![format!("{}p", h)];
+            if let Some(f) = fps {
+                parts.push(format!("{}fps", f));
+            }
+            if !codec_short.is_empty() && codec_short != "none" {
+                parts.push(codec_short);
+            } else {
+                parts.push(ext.clone());
+            }
+            if let Some(sz) = format_approx_size(filesize_bytes) {
+                parts.push(sz);
+            }
+            let cand = RawCandidate {
+                opt: MediaFormatOption {
+                    label: parts.join(" · "),
+                    format_id: fid.to_string(),
+                    height: Some(h),
+                    fps,
+                    ext: ext.clone(),
+                    vcodec,
+                    acodec,
+                    filesize_bytes,
+                    has_audio,
+                    is_audio_only: false,
+                },
+                score: rank,
+                high_fps,
+            };
+            video_tiers
+                .entry((h, high_fps))
+                .and_modify(|cur| {
+                    if cand.score > cur.score {
+                        *cur = RawCandidate {
+                            opt: cand.opt.clone(),
+                            score: cand.score,
+                            high_fps: cand.high_fps,
+                        };
+                    }
+                })
+                .or_insert(cand);
+        } else if !has_video && has_audio {
+            let codec_short = short_codec_name(acodec.as_deref());
+            let mut rank = (abr * 100.0) as u64;
+            if ext == "m4a" || ext == "webm" {
+                rank = rank.saturating_add(5_000);
+            }
+            let mut parts = vec!["仅音频".to_string()];
+            if !codec_short.is_empty() && codec_short != "none" {
+                parts.push(codec_short);
+            } else {
+                parts.push(ext.clone());
+            }
+            if let Some(sz) = format_approx_size(filesize_bytes) {
+                parts.push(sz);
+            }
+            let cand = RawCandidate {
+                opt: MediaFormatOption {
+                    label: parts.join(" · "),
+                    format_id: fid.to_string(),
+                    height: None,
+                    fps: None,
+                    ext,
+                    vcodec,
+                    acodec,
+                    filesize_bytes,
+                    has_audio: true,
+                    is_audio_only: true,
+                },
+                score: rank,
+                high_fps: false,
+            };
+            if best_audio
+                .as_ref()
+                .is_none_or(|(_, cur_rank)| rank > *cur_rank)
+            {
+                best_audio = Some((cand, rank));
+            }
+        }
+    }
+
+    let mut videos: Vec<RawCandidate> = video_tiers.into_values().collect();
+    videos.sort_by(|a, b| {
+        b.opt
+            .height
+            .unwrap_or(0)
+            .cmp(&a.opt.height.unwrap_or(0))
+            .then_with(|| b.high_fps.cmp(&a.high_fps))
+            .then_with(|| b.score.cmp(&a.score))
+    });
+    videos.truncate(10);
+
+    let mut formats: Vec<MediaFormatOption> = videos.into_iter().map(|c| c.opt).collect();
+    if let Some((audio, _)) = best_audio {
+        formats.push(audio.opt);
+    }
+
+    Ok(MediaProbeResult {
+        title,
+        duration_sec,
+        cached: false,
+        formats,
+    })
+}
+
+fn configure_ytdlp_child_env(
+    command: &mut Command,
+    normalized_net_mode: &str,
+    clean_env: &[(String, String)],
+) {
+    command.env_clear();
+    for key in ["SystemRoot", "TEMP", "TMP"] {
+        if let Ok(value) = std::env::var(key) {
+            command.env(key, value);
+        }
+    }
+    if normalized_net_mode == "system" {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
+        }
+    }
+    command.envs(clean_env.iter().cloned());
+}
+
+fn probe_media_formats_with_locked_ytdlp(
+    page_url: &str,
+    normalized_net_mode: &str,
+    proxy_url: Option<&str>,
+    cookies_file: Option<&str>,
+    cache: &ComponentVerificationCache,
+) -> Result<MediaProbeResult, String> {
+    let root = install_root();
+    let manifest = load_manifest(&root).map_err(|e| e.message)?;
+    let _set_id = manifest
+        .verify_ready_for_execution_cached(&root, cache)
+        .map_err(|e| format!("组件未就绪: {}", e.message))?;
+    let ytdlp_bin = component_path(&manifest, &root, "yt-dlp")
+        .ok_or_else(|| "COMPONENT_LOCK 缺少 yt-dlp 路径".to_string())?;
+    let deno_bin =
+        component_path(&manifest, &root, "deno").unwrap_or_else(|| root.join("components/deno/deno.exe"));
+    let ytdlp_proxy_arg = match normalized_net_mode {
+        "direct" => Some(""),
+        "manual" => Some(proxy_url.unwrap_or("")),
+        _ => None,
+    };
+    let cookies_path = cookies_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let spec = build_ytdlp_probe_command(
+        &ytdlp_bin,
+        &deno_bin,
+        YtdlpCommandOptions {
+            proxy_arg: ytdlp_proxy_arg,
+            cookies_file: cookies_path.as_deref(),
+        },
+        page_url,
+    )
+    .map_err(|e| e.message)?;
+
+    let mut command = Command::new(&spec.executable);
+    apply_no_window(&mut command);
+    command.args(&spec.args);
+    configure_ytdlp_child_env(&mut command, normalized_net_mode, &spec.clean_env);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ManagedChild::spawn(&mut command)
+        .map_err(|e| format!("启动 yt-dlp 探测失败: {}", e))?;
+    let stdout = child.take_stdout().expect("stdout piped");
+    let stderr = child.take_stderr().expect("stderr piped");
+
+    let stdout_thread = thread::spawn(move || {
+        let mut lines = Vec::new();
+        read_lossy_lines(stdout, |line| {
+            if !line.trim().is_empty() {
+                lines.push(line);
+            }
+        });
+        lines
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut lines = Vec::new();
+        read_lossy_lines(stderr, |line| {
+            if !line.trim().is_empty() {
+                lines.push(line);
+            }
+        });
+        lines.join("\n")
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    child.kill_tree();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err("分辨率探测超时（已保留预设分辨率供选择）".to_string());
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                child.kill_tree();
+                return Err(format!("等待探测进程失败: {}", e));
+            }
+        }
+    };
+    let out_lines = stdout_thread.join().unwrap_or_default();
+    let err_text = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        let short_err = err_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp 探测退出非零");
+        return Err(short_err.to_string());
+    }
+    let json_line = out_lines
+        .into_iter()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or_else(|| "yt-dlp 未输出有效的格式 JSON".to_string())?;
+    parse_ytdlp_formats_json(&json_line)
 }
 
 fn output_stem(file_name_hint: &str) -> &str {
@@ -1131,7 +1642,7 @@ fn handle_request(
                 proxy_arg: ytdlp_proxy_arg,
                 cookies_file: cookies_path.as_deref(),
             },
-            format_expr(request.media_intent.as_ref()),
+            &format_expr(request.media_intent.as_ref()),
             &output_template(&request, &out_dir),
             page_url,
             4,

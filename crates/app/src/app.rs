@@ -9,6 +9,7 @@ use std::time::Duration;
 impl eframe::App for RustCatchDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
+        self.poll_pending_format_probe();
         if self.drain_ipc_requests() {
             self.force_quit = true;
             self.persist_state();
@@ -564,10 +565,111 @@ impl RustCatchDesktopApp {
                             ui.label(line);
                         }
                         ui.separator();
+                        let mut next_quality_sel: Option<(String, String)> = None;
+                        let mut trigger_probe = false;
+                        if self.pending_task_id.is_none()
+                            && crate::runner::select_download_engine(
+                                &pending_url,
+                                None,
+                                crate::runner::DownloadEngineMode::Auto,
+                            ) == "ytdlp"
+                        {
+                            let cur_mode = self.pending_quality_mode.clone();
+                            let cur_label = self.pending_quality_label.clone();
+                            let probed = self.pending_probed_formats.clone();
+                            ui.horizontal(|ui| {
+                                ui.label("画质 / 分辨率");
+                                egui::ComboBox::from_id_salt("download_info_quality_combo")
+                                    .selected_text(&cur_label)
+                                    .width(260.0)
+                                    .show_ui(ui, |ui| {
+                                        let best_lbl = "最高画质 (自动最佳)".to_string();
+                                        if ui
+                                            .selectable_label(cur_mode == "best", &best_lbl)
+                                            .clicked()
+                                        {
+                                            next_quality_sel =
+                                                Some(("best".to_string(), best_lbl));
+                                        }
+                                        if !probed.is_empty() {
+                                            ui.separator();
+                                            for opt in &probed {
+                                                let mode = format!("fmt:{}", opt.format_id);
+                                                if ui
+                                                    .selectable_label(
+                                                        cur_mode == mode,
+                                                        &opt.label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    next_quality_sel =
+                                                        Some((mode, opt.label.clone()));
+                                                }
+                                            }
+                                        }
+                                        ui.separator();
+                                        for (mode, lbl) in [
+                                            ("2160", "4K (2160p 上限)"),
+                                            ("1440", "2K (1440p 上限)"),
+                                            ("1080", "1080p Full HD 上限"),
+                                            ("720", "720p HD 上限"),
+                                            ("480", "480p 标清上限"),
+                                            ("360", "360p 流畅上限"),
+                                            ("audio", "仅音频 (最佳音质)"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(cur_mode == mode, lbl)
+                                                .clicked()
+                                            {
+                                                next_quality_sel = Some((
+                                                    mode.to_string(),
+                                                    lbl.to_string(),
+                                                ));
+                                            }
+                                        }
+                                    });
+                                if ui
+                                    .add_enabled(
+                                        !self.pending_format_probe_in_flight,
+                                        egui::Button::new("探测分辨率"),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_probe = true;
+                                }
+                            });
+                            if self.pending_format_probe_in_flight {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(20, 100, 190),
+                                    "正在后台探测网站可用清晰度（不影响现在直接点确定）...",
+                                );
+                            } else if !self.pending_probed_formats.is_empty() {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(30, 126, 52),
+                                    format!(
+                                        "已从站点获取 {} 档清晰度（下拉可精确点选）",
+                                        self.pending_probed_formats.len()
+                                    ),
+                                );
+                            } else if let Some(ref probe_err) = self.pending_format_probe_error {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(160, 100, 20),
+                                    format!("探测提示（仍可用上方预设分辨率）: {}", probe_err),
+                                );
+                            }
+                        }
                         ui.horizontal(|ui| {
                             ui.label("文件名");
                             ui.text_edit_singleline(&mut file_name);
                         });
+                        if let Some((q_mode, q_label)) = next_quality_sel {
+                            self.set_pending_quality_mode(q_mode, q_label);
+                            file_name = self.pending_file_name.clone();
+                            category = self.pending_category.clone();
+                        }
+                        if trigger_probe {
+                            self.start_pending_format_probe();
+                        }
                         ui.horizontal(|ui| {
                             ui.label("保存目录");
                             ui.text_edit_singleline(&mut directory);

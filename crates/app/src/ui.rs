@@ -247,6 +247,13 @@ pub struct RustCatchDesktopApp {
     pub browser_integration_status: Option<(bool, String)>,
     pub last_clipboard_prompt_url: Option<String>,
     pub pending_prompt_source: Option<String>,
+    pub pending_quality_mode: String,
+    pub pending_quality_label: String,
+    pub pending_probed_formats: Vec<crate::runner::MediaFormatOption>,
+    pub pending_format_probe_in_flight: bool,
+    pub pending_format_probe_error: Option<String>,
+    pub pending_format_probe_rx:
+        Option<Receiver<Result<crate::runner::MediaProbeResult, String>>>,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -362,6 +369,12 @@ impl Default for RustCatchDesktopApp {
             browser_integration_status: None,
             last_clipboard_prompt_url: None,
             pending_prompt_source: None,
+            pending_quality_mode: "best".to_string(),
+            pending_quality_label: "最高画质 (自动最佳)".to_string(),
+            pending_probed_formats: Vec::new(),
+            pending_format_probe_in_flight: false,
+            pending_format_probe_error: None,
+            pending_format_probe_rx: None,
         }
     }
 }
@@ -448,6 +461,32 @@ pub(crate) fn default_media_intent() -> MediaIntent {
         require_exact_format: false,
         selected_format_ids: vec![],
     }
+}
+
+pub fn build_media_intent_from_selection(
+    max_height: Option<u32>,
+    format_id: Option<&str>,
+    audio_only: bool,
+) -> MediaIntent {
+    let mut intent = default_media_intent();
+    if audio_only {
+        intent.kind = MediaKind::AudioOnly;
+        intent.preset = MediaPreset::AudioOnly;
+    }
+    if let Some(fid) = format_id.map(str::trim).filter(|s| !s.is_empty()) {
+        intent.selected_format_ids = vec![fid.to_string()];
+        if !audio_only {
+            intent.preset = MediaPreset::Custom;
+        }
+    }
+    if let Some(h) = max_height.filter(|&h| h >= 144) {
+        intent.max_height = Some(h);
+        if !audio_only {
+            intent.preset = MediaPreset::Custom;
+        }
+        intent.allow_quality_downgrade = true;
+    }
+    intent
 }
 
 impl RustCatchDesktopApp {
@@ -569,6 +608,12 @@ impl RustCatchDesktopApp {
             browser_integration_status: None,
             last_clipboard_prompt_url: None,
             pending_prompt_source: None,
+            pending_quality_mode: "best".to_string(),
+            pending_quality_label: "最高画质 (自动最佳)".to_string(),
+            pending_probed_formats: Vec::new(),
+            pending_format_probe_in_flight: false,
+            pending_format_probe_error: None,
+            pending_format_probe_rx: None,
         };
 
         match state_store.load() {
@@ -1106,9 +1151,142 @@ impl RustCatchDesktopApp {
         self.pending_queue_id = "main".to_string();
         self.pending_media_id = identity.map(|(_, media_id)| media_id);
         self.pending_start_now = true;
+        self.pending_quality_mode = "best".to_string();
+        self.pending_quality_label = "最高画质 (自动最佳)".to_string();
+        self.pending_probed_formats.clear();
+        self.pending_format_probe_in_flight = false;
+        self.pending_format_probe_error = None;
+        self.pending_format_probe_rx = None;
+        if is_media_site {
+            self.start_pending_format_probe();
+        }
         self.open_dialog = Some(UiDialog::DownloadInfo);
         self.status_message = format!("地址已解析，等待确认: {}", trimmed);
         true
+    }
+
+    pub fn start_pending_format_probe(&mut self) {
+        if self.pending_url.trim().is_empty() || self.pending_format_probe_in_flight {
+            return;
+        }
+        self.pending_format_probe_error = None;
+        self.pending_format_probe_in_flight = true;
+        self.pending_format_probe_rx = Some(self.worker.spawn_media_formats_probe(
+            self.pending_url.clone(),
+            self.network_mode.clone(),
+            self.proxy_url.clone(),
+            self.ytdlp_cookies_file.clone(),
+        ));
+    }
+
+    pub fn poll_pending_format_probe(&mut self) {
+        let Some(ref rx) = self.pending_format_probe_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.pending_format_probe_in_flight = false;
+                self.pending_format_probe_rx = None;
+                self.pending_probed_formats = res.formats;
+                self.pending_format_probe_error = None;
+                if let Some(fid) = self.pending_quality_mode.strip_prefix("fmt:")
+                    && let Some(found) = self
+                        .pending_probed_formats
+                        .iter()
+                        .find(|opt| opt.format_id == fid)
+                {
+                    self.pending_quality_label = found.label.clone();
+                }
+            }
+            Ok(Err(err)) => {
+                self.pending_format_probe_in_flight = false;
+                self.pending_format_probe_rx = None;
+                self.pending_format_probe_error = Some(err);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_format_probe_in_flight = false;
+                self.pending_format_probe_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    pub fn set_pending_quality_mode(&mut self, mode: String, label: String) {
+        self.pending_quality_mode = mode.clone();
+        self.pending_quality_label = label;
+        let is_audio = mode == "audio"
+            || mode
+                .strip_prefix("fmt:")
+                .and_then(|fid| {
+                    self.pending_probed_formats
+                        .iter()
+                        .find(|f| f.format_id == fid)
+                })
+                .is_some_and(|f| f.is_audio_only);
+        if is_audio {
+            if let Some((stem, _)) = self.pending_file_name.rsplit_once('.') {
+                self.pending_file_name = format!("{}.m4a", stem);
+            }
+            self.pending_category = "音乐 (Music)".to_string();
+        } else if select_download_engine(&self.pending_url, None, DownloadEngineMode::Auto)
+            == "ytdlp"
+        {
+            if let Some((stem, ext)) = self.pending_file_name.rsplit_once('.')
+                && matches!(ext.to_ascii_lowercase().as_str(), "m4a" | "mp3" | "opus" | "bin")
+            {
+                self.pending_file_name = format!("{}.mp4", stem);
+            }
+            self.pending_category = "视频 (Video)".to_string();
+        }
+    }
+
+    pub fn apply_pending_quality(
+        &mut self,
+        max_height: Option<u32>,
+        format_id: Option<&str>,
+        audio_only: bool,
+        label_override: Option<&str>,
+    ) {
+        let fid = format_id.map(str::trim).filter(|s| !s.is_empty());
+        let (mode, default_label) = if audio_only {
+            ("audio".to_string(), "仅音频 (最佳音质)".to_string())
+        } else if let Some(id) = fid {
+            (format!("fmt:{}", id), format!("格式 #{}", id))
+        } else if let Some(h) = max_height.filter(|&h| h >= 144) {
+            (h.to_string(), format!("{}p", h))
+        } else {
+            ("best".to_string(), "最高画质 (自动最佳)".to_string())
+        };
+        let label = label_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_label);
+        self.set_pending_quality_mode(mode, label);
+    }
+
+    pub(crate) fn pending_media_intent(&self) -> Option<MediaIntent> {
+        let is_ytdlp = self.pending_media_id.is_some()
+            || select_download_engine(&self.pending_url, None, DownloadEngineMode::Auto) == "ytdlp";
+        if !is_ytdlp {
+            return None;
+        }
+        let mode = self.pending_quality_mode.as_str();
+        if mode == "audio" {
+            return Some(build_media_intent_from_selection(None, None, true));
+        }
+        if let Some(fid) = mode.strip_prefix("fmt:") {
+            let is_audio = self
+                .pending_probed_formats
+                .iter()
+                .find(|f| f.format_id == fid)
+                .is_some_and(|f| f.is_audio_only);
+            return Some(build_media_intent_from_selection(None, Some(fid), is_audio));
+        }
+        if let Ok(h) = mode.parse::<u32>() {
+            return Some(build_media_intent_from_selection(Some(h), None, false));
+        }
+        Some(default_media_intent())
     }
 
     /// Confirms the download-info dialog. Creates a new task, or saves edits to an existing task.
@@ -1148,10 +1326,7 @@ impl RustCatchDesktopApp {
             return true;
         }
 
-        let media_intent = self
-            .pending_media_id
-            .as_ref()
-            .map(|_| default_media_intent());
+        let media_intent = self.pending_media_intent();
         let routed_engine = select_download_engine(
             &self.pending_url,
             media_intent.as_ref(),
@@ -1202,9 +1377,10 @@ impl RustCatchDesktopApp {
         }
         let task_id = response.task_id.unwrap_or_default();
         if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
+            let is_video_cat = rec.media_intent.as_ref().is_some_and(|m| m.kind != MediaKind::AudioOnly);
             rec.category = infer_category_with_rules(
                 &self.pending_file_name,
-                rec.media_intent.is_some(),
+                is_video_cat,
                 &self.category_rules,
             );
         }
@@ -1493,6 +1669,30 @@ impl RustCatchDesktopApp {
         out_dir_override: Option<&str>,
         source_label: Option<&str>,
     ) -> Result<serde_json::Value, ErrorDetail> {
+        self.prompt_download_dialog_with_quality(
+            raw_url,
+            filename_override,
+            out_dir_override,
+            source_label,
+            None,
+            None,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prompt_download_dialog_with_quality(
+        &mut self,
+        raw_url: &str,
+        filename_override: Option<&str>,
+        out_dir_override: Option<&str>,
+        source_label: Option<&str>,
+        max_height: Option<u32>,
+        format_id: Option<&str>,
+        audio_only: bool,
+        quality_label: Option<&str>,
+    ) -> Result<serde_json::Value, ErrorDetail> {
         if !self.prepare_add_url(raw_url) {
             return Err(ErrorDetail {
                 code: mdm_ipc::ErrorCode::InvalidRequest,
@@ -1510,14 +1710,21 @@ impl RustCatchDesktopApp {
         {
             sanitize_file_name(name)?;
             self.pending_file_name = name.to_string();
+            let is_media = select_download_engine(raw_url, None, DownloadEngineMode::Auto) == "ytdlp";
             self.pending_category = infer_category_with_rules(
                 name,
-                self.pending_media_id.is_some(),
+                is_media,
                 &self.category_rules,
             );
         }
         if let Some(dir) = out_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
             self.pending_directory = dir.to_string();
+        }
+        if max_height.is_some()
+            || format_id.is_some_and(|s| !s.trim().is_empty())
+            || audio_only
+        {
+            self.apply_pending_quality(max_height, format_id, audio_only, quality_label);
         }
         self.pending_prompt_source = source_label.map(str::to_string);
         self.pending_show_window = true;
@@ -1533,6 +1740,8 @@ impl RustCatchDesktopApp {
             "url_redacted": LogRedactor::redact_url(&self.pending_url),
             "filename": self.pending_file_name,
             "category": self.pending_category,
+            "quality_mode": self.pending_quality_mode,
+            "quality_label": self.pending_quality_label,
             "hidden_to_tray": false,
         }))
     }

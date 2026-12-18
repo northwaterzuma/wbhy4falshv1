@@ -165,6 +165,41 @@ fn test_ytdlp_command_rejects_unsafe_page_url() {
 }
 
 #[test]
+fn test_ytdlp_probe_command_builds_dump_json_and_rejects_unsafe_url() {
+    use mdm_tools::{YtdlpCommandOptions, build_ytdlp_probe_command};
+
+    let spec = build_ytdlp_probe_command(
+        Path::new("yt-dlp.exe"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: Some("http://127.0.0.1:7890"),
+            cookies_file: None,
+        },
+        "https://www.youtube.com/watch?v=abc123",
+    )
+    .unwrap();
+    assert!(spec.args.contains(&"--dump-single-json".to_string()));
+    assert!(spec.args.contains(&"--skip-download".to_string()));
+    assert!(spec.args.contains(&"--no-playlist".to_string()));
+    assert!(spec.args.contains(&"--ignore-config".to_string()));
+    assert!(spec.clean_env.iter().any(|(k, v)| k == "PYTHONUTF8" && v == "1"));
+    assert!(
+        spec.clean_env
+            .iter()
+            .any(|(k, v)| k == "PYTHONIOENCODING" && v == "utf-8:replace")
+    );
+    assert!(
+        build_ytdlp_probe_command(
+            Path::new("yt-dlp.exe"),
+            Path::new("deno.exe"),
+            YtdlpCommandOptions::default(),
+            "-evil-flag"
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn test_ytdlp_command_options_proxy_modes_and_cookies() {
     use mdm_tools::{YtdlpCommandOptions, build_ytdlp_command_with_options};
 

@@ -262,12 +262,13 @@ class NativeBridgeClient {
       }
       const rid = msg.request_id || this.nextId("req");
       msg.request_id = rid;
+      const timeoutMs = msg.op === "media.formats" ? 28000 : 6000;
       const timer = setTimeout(() => {
         if (this.pending.has(rid)) {
           this.pending.delete(rid);
           reject(new Error(`Timeout waiting for ${rid}`));
         }
-      }, 6000);
+      }, timeoutMs);
       this.pending.set(rid, {
         resolve: (val) => {
           clearTimeout(timer);
@@ -312,7 +313,14 @@ class NativeBridgeClient {
 
 const nativeClient = new NativeBridgeClient();
 
-async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_http", promptDialog = true) {
+async function sendDirectTaskToCore(
+  url,
+  fileNameHint,
+  pageUrl,
+  kind = "direct_http",
+  promptDialog = true,
+  qualityOpts = null
+) {
   const rid = nativeClient.nextId("task");
   const ok = await nativeClient.ensureConnected();
   if (!ok) {
@@ -329,22 +337,29 @@ async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_h
           replayability: "known_replayable",
           replayability_evidence_ref: "browser_extension_action"
         };
+  const payload = {
+    source,
+    output: {
+      directory_policy: "category_default",
+      file_name_hint: fileNameHint || "download.bin"
+    },
+    context_ref: null,
+    network_profile_id: "system-default",
+    media_intent: null,
+    prompt_dialog: Boolean(promptDialog)
+  };
+  if (qualityOpts && typeof qualityOpts === "object") {
+    if (qualityOpts.maxHeight) payload.max_height = Number(qualityOpts.maxHeight);
+    if (qualityOpts.formatId) payload.format_id = String(qualityOpts.formatId);
+    if (qualityOpts.audioOnly) payload.audio_only = true;
+    if (qualityOpts.qualityLabel) payload.quality_label = String(qualityOpts.qualityLabel);
+  }
   const resp = await nativeClient.send({
     version: 1,
     request_id: rid,
     idempotency_key: `ext-${rid}`,
     op: "task.add",
-    payload: {
-      source,
-      output: {
-        directory_policy: "category_default",
-        file_name_hint: fileNameHint || "download.bin"
-      },
-      context_ref: null,
-      network_profile_id: "system-default",
-      media_intent: null,
-      prompt_dialog: Boolean(promptDialog)
-    }
+    payload
   });
   const okStatus =
     resp &&
@@ -363,6 +378,36 @@ async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_h
       (resp && resp.data && resp.data.forward_error) ||
       (resp && resp.error ? resp.error.message : null)
   };
+}
+
+async function fetchMediaFormats(targetUrl) {
+  const ok = await nativeClient.ensureConnected();
+  if (!ok) {
+    return { ok: false, error: nativeClient.lastError || "Native host disconnected" };
+  }
+  try {
+    const resp = await nativeClient.send({
+      version: 1,
+      request_id: nativeClient.nextId("fmt"),
+      idempotency_key: nativeClient.nextId("fmt-idem"),
+      op: "media.formats",
+      payload: { url: targetUrl }
+    });
+    if (resp && resp.status === "ok" && resp.data) {
+      return {
+        ok: true,
+        title: resp.data.title || null,
+        cached: Boolean(resp.data.cached),
+        formats: Array.isArray(resp.data.formats) ? resp.data.formats : []
+      };
+    }
+    return {
+      ok: false,
+      error: (resp && resp.error && resp.error.message) || "Probe failed"
+    };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  }
 }
 
 export function isReplayableDirectGet(downloadItem, siteRuleRef) {
@@ -596,6 +641,18 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         sendResponse({ ok: true, navEpoch: getNavEpoch(sender.tab.id) });
         return;
       }
+      if (msg.type === "rustcatch.probe_formats") {
+        const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
+        const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
+        const targetUrl = isCanonicalVideoSitePage(pageUrl) ? pageUrl : (cardVideoUrl || pageUrl);
+        if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
+          sendResponse({ ok: false, error: "Invalid page URL" });
+          return;
+        }
+        const res = await fetchMediaFormats(targetUrl);
+        sendResponse(res);
+        return;
+      }
       if (msg.type === "rustcatch.download_video") {
         const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
         const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
@@ -616,7 +673,13 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         }
         const hint = kind === "direct_http" ? filenameFromUrl(targetUrl, "mp4") : "";
         const promptDialog = msg.promptDialog !== false;
-        const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog);
+        const qualityOpts = {
+          maxHeight: msg.maxHeight || null,
+          formatId: msg.formatId || null,
+          audioOnly: Boolean(msg.audioOnly),
+          qualityLabel: msg.qualityLabel || null
+        };
+        const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog, qualityOpts);
         sendResponse(res);
         return;
       }

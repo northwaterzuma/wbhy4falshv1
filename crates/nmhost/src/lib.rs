@@ -108,14 +108,51 @@ impl NativeHostSession {
         false
     }
 
-    fn forward_task_to_core(
+    fn send_core_ipc(
         &self,
-        task_id: &str,
-        prompt_dialog: bool,
+        cmd: &str,
+        args: serde_json::Value,
+        gui_mode_on_autostart: bool,
+        timeout_ms: u64,
     ) -> Result<serde_json::Value, String> {
         let Some(ref data_dir) = self.core_data_dir else {
             return Err("Core IPC forwarding is not configured".to_string());
         };
+        let resp = match ControlIpcClient::send_request(data_dir, cmd, args.clone(), timeout_ms) {
+            Ok(r) => r,
+            Err(err) => {
+                if Self::should_autostart_core()
+                    && Self::ensure_core_running(
+                        data_dir,
+                        self.core_log_dir.as_deref(),
+                        gui_mode_on_autostart,
+                    )
+                {
+                    ControlIpcClient::send_request(data_dir, cmd, args, timeout_ms)
+                        .map_err(|e| format!("{:?}", e))?
+                } else {
+                    return Err(format!("{:?}", err));
+                }
+            }
+        };
+        if resp.ok {
+            Ok(resp.data.unwrap_or_else(|| serde_json::json!({})))
+        } else {
+            let msg = resp
+                .error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .unwrap_or_else(|| "Core IPC request rejected".to_string());
+            Err(msg)
+        }
+    }
+
+    fn forward_task_to_core(
+        &self,
+        task_id: &str,
+        prompt_dialog: bool,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
         let Some(task) = self.coordinator.tasks.get(task_id) else {
             return Err(format!("Local bridge task '{}' not found", task_id));
         };
@@ -146,6 +183,15 @@ impl NativeHostSession {
             "idempotency_key".to_string(),
             serde_json::Value::String(task.idempotency_key.clone()),
         );
+        if let Some(p) = payload {
+            for key in ["max_height", "format_id", "audio_only", "quality_label"] {
+                if let Some(val) = p.get(key)
+                    && !val.is_null()
+                {
+                    args.insert(key.to_string(), val.clone());
+                }
+            }
+        }
         if prompt_dialog {
             args.insert(
                 "source".to_string(),
@@ -158,49 +204,22 @@ impl NativeHostSession {
         } else {
             "task.add"
         };
-        let resp = match ControlIpcClient::send_request(
-            data_dir,
-            ipc_cmd,
-            serde_json::Value::Object(args.clone()),
-            5000,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                if Self::should_autostart_core()
-                    && Self::ensure_core_running(data_dir, self.core_log_dir.as_deref(), prompt_dialog)
-                {
-                    ControlIpcClient::send_request(
-                        data_dir,
-                        ipc_cmd,
-                        serde_json::Value::Object(args),
-                        5000,
-                    )
-                    .map_err(|e| format!("{:?}", e))?
-                } else {
-                    return Err(format!("{:?}", err));
-                }
-            }
-        };
-        if resp.ok {
-            Ok(resp.data.unwrap_or_else(|| serde_json::json!({})))
-        } else {
-            let msg = resp
-                .error
-                .as_ref()
-                .map(|e| e.message.clone())
-                .unwrap_or_else(|| "Core IPC request rejected".to_string());
-            Err(msg)
-        }
+        self.send_core_ipc(ipc_cmd, serde_json::Value::Object(args), prompt_dialog, 5000)
     }
 
-    fn maybe_attach_core_forward(&self, resp: &mut BrowserBridgeResponse, prompt_dialog: bool) {
+    fn maybe_attach_core_forward(
+        &self,
+        resp: &mut BrowserBridgeResponse,
+        prompt_dialog: bool,
+        payload: Option<&serde_json::Value>,
+    ) {
         if self.core_data_dir.is_none() {
             return;
         }
         let Some(ref local_task_id) = resp.task_id else {
             return;
         };
-        let outcome = self.forward_task_to_core(local_task_id, prompt_dialog);
+        let outcome = self.forward_task_to_core(local_task_id, prompt_dialog, payload);
         let obj = resp
             .data
             .get_or_insert_with(|| serde_json::json!({}));
@@ -431,7 +450,7 @@ impl NativeHostSession {
                     &task_id, expected_revision, &token, dl_id, cancelled, now_epoch_ms);
                 let prompt_dialog = req.payload["prompt_dialog"].as_bool().unwrap_or(false);
                 if resp.status == ResponseStatus::Queued {
-                    self.maybe_attach_core_forward(&mut resp, prompt_dialog);
+                    self.maybe_attach_core_forward(&mut resp, prompt_dialog, Some(&req.payload));
                 }
                 resp
             }
@@ -468,9 +487,41 @@ impl NativeHostSession {
                     resp.status,
                     ResponseStatus::Accepted | ResponseStatus::Ok | ResponseStatus::Queued
                 ) {
-                    self.maybe_attach_core_forward(&mut resp, prompt_dialog);
+                    self.maybe_attach_core_forward(&mut resp, prompt_dialog, Some(&req.payload));
                 }
                 resp
+            }
+            "media.formats" => {
+                let Some(url) = req.payload["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return BrowserBridgeResponse::error(&req.request_id, ErrorCode::InvalidRequest, "Missing url for media.formats", false, None);
+                };
+                match self.send_core_ipc(
+                    "media.formats",
+                    serde_json::json!({ "url": url }),
+                    false,
+                    28_000,
+                ) {
+                    Ok(data) => BrowserBridgeResponse {
+                        version: PROTOCOL_VERSION_V1,
+                        request_id: req.request_id,
+                        status: ResponseStatus::Ok,
+                        task_id: None,
+                        task_state: None,
+                        revision: None,
+                        durable: None,
+                        handoff_token: None,
+                        expires_at: None,
+                        data: Some(data),
+                        error: None,
+                    },
+                    Err(err) => BrowserBridgeResponse::error(
+                        &req.request_id,
+                        ErrorCode::NetworkError,
+                        err,
+                        true,
+                        Some(2000),
+                    ),
+                }
             }
             "task.get" => {
                 let task_id = req.payload["task_id"].as_str().unwrap_or_default();
