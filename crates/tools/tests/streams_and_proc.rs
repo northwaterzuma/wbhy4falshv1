@@ -327,6 +327,13 @@ fn test_non_visitor_redirects_are_ignored() {
         ),
         None
     );
+    // Gate whose url= target is bare Weibo root homepage must also be rejected.
+    assert_eq!(
+        extract_weibo_visitor_target(
+            "[redirect] Following redirect to https://passport.weibo.com/visitor/visitor?entry=miniblog&a=enter&url=https%3A%2F%2Fweibo.com%2F&domain=weibo.com"
+        ),
+        None
+    );
 }
 
 #[test]

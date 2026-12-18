@@ -101,6 +101,19 @@ ERROR: [youtube] zEYbS2DuGQ4: Requested format is not available. Use --list-form
     assert!(detail.message.contains("cookies.txt"));
 }
 
+#[test]
+fn test_weibo_visitor_gate_classifies_as_auth_required() {
+    let real_stderr = "\
+WARNING: [generic] Falling back on generic information extractor
+ERROR: Unsupported URL: https://passport.weibo.com/visitor/visitor?entry=miniblog&a=enter&url=https%3A%2F%2Fweibo.com%2F&domain=weibo.com";
+    let (cat, detail) = classify_ytdlp_stderr(real_stderr);
+    assert_eq!(cat, YtDlpErrorCategory::AuthRequired);
+    assert_eq!(detail.code, mdm_ipc::ErrorCode::AuthRequired);
+    assert!(!detail.retryable);
+    assert!(detail.message.contains("微博触发访客/登录校验"));
+    assert!(detail.message.contains("cookies.txt"));
+}
+
 // ---------- TEST-07D: format selection ----------
 
 #[test]

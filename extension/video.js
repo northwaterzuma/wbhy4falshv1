@@ -41,6 +41,7 @@
         type: "rustcatch.download_video",
         srcUrl: meta ? meta.srcUrl : null,
         videoPageUrl: meta ? meta.videoPageUrl : null,
+        postPageUrl: meta ? meta.postPageUrl : null,
         pageUrl: location.href,
         title: document.title || "",
         promptDialog: true,
@@ -55,9 +56,15 @@
             (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
             (res && res.error) ||
             "请先在 RustCatch 注册扩展 ID";
-          dlBtn.textContent = "请先在 RustCatch 注册插件";
-          dlBtn.title = reason;
-          dlBtn.style.background = "#c53030";
+          if (res && res.userHint) {
+            dlBtn.textContent = res.userHint;
+            dlBtn.title = reason;
+            dlBtn.style.background = "#b7791f";
+          } else {
+            dlBtn.textContent = "请先在 RustCatch 注册插件";
+            dlBtn.title = reason;
+            dlBtn.style.background = "#c53030";
+          }
         } else if (res.prompted) {
           dlBtn.textContent = "已弹出下载框 ✓";
           dlBtn.style.background = "#1e7e34";
@@ -359,17 +366,19 @@
   function extractVideoMetadata(targetEl) {
     let srcUrl = null;
     let videoPageUrl = null;
+    let postPageUrl = null;
     if (targetEl) {
       const videoEl =
         targetEl.tagName === "VIDEO"
           ? targetEl
           : (targetEl.querySelector && targetEl.querySelector("video")) || null;
       if (videoEl) {
-        srcUrl = videoEl.currentSrc || videoEl.src || null;
+        const sourceEl = videoEl.querySelector && videoEl.querySelector("source[src]");
+        srcUrl = videoEl.currentSrc || videoEl.src || (sourceEl && sourceEl.src) || null;
       }
       const card =
         targetEl.closest(
-          'article, [role="article"], [class*="Feed"], [class*="card"], .wbpv-video-wrap'
+          'article, [role="article"], [class*="Feed_body"], [class*="wbpro-feed"], [class*="Feed"], [class*="card"]'
         ) || targetEl.parentElement;
       if (card && card.querySelectorAll) {
         const anchors = card.querySelectorAll("a[href]");
@@ -385,10 +394,16 @@
             videoPageUrl = href;
             break;
           }
+          if (
+            !postPageUrl &&
+            /^https?:\/\/(?:www\.)?weibo\.com\/(?:\d+\/[A-Za-z0-9]{6,}|detail\/\d+)/i.test(href)
+          ) {
+            postPageUrl = href;
+          }
         }
       }
     }
-    return { srcUrl, videoPageUrl };
+    return { srcUrl, videoPageUrl, postPageUrl };
   }
 
   function findBestVisibleVideo() {

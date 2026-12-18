@@ -70,6 +70,9 @@ pub fn extract_weibo_visitor_target(line: &str) -> Option<String> {
     if !(target_host == "weibo.com" || target_host.ends_with(".weibo.com")) {
         return None;
     }
+    if target_url.path().trim_matches('/').is_empty() {
+        return None;
+    }
     Some(target)
 }
 

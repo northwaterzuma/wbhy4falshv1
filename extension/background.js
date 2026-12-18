@@ -108,6 +108,43 @@ function isCanonicalVideoSitePage(rawUrl) {
   return false;
 }
 
+function isFeedOrHomeLandingPage(rawUrl) {
+  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const p = parsed.pathname.toLowerCase();
+    if (host === "weibo.com" || host === "www.weibo.com" || host === "s.weibo.com") {
+      if (p === "/" || p === "/hot" || p.startsWith("/mygroups") || p.startsWith("/newlogin")) {
+        return true;
+      }
+    }
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      if (p === "/" || p.startsWith("/feed")) {
+        return true;
+      }
+    }
+    if ((host === "bilibili.com" || host.endsWith(".bilibili.com")) && p === "/") {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function isDirectNonBlobHttpUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+  if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function isMediaResourceUrl(url, headers) {
   if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
     return null;
@@ -764,6 +801,9 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         let probeReferer = null;
         if (isCanonicalVideoSitePage(pageUrl)) {
           probeUrl = pageUrl;
+        } else if (isDirectNonBlobHttpUrl(msg.srcUrl)) {
+          probeUrl = msg.srcUrl;
+          probeReferer = pageUrl;
         } else if (cardVideoUrl) {
           probeUrl = cardVideoUrl;
         } else {
@@ -771,9 +811,6 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           if (sniffed) {
             probeUrl = sniffed.url;
             probeReferer = sniffed.referer || pageUrl;
-          } else if (msg.srcUrl && !msg.srcUrl.startsWith("blob:")) {
-            probeUrl = msg.srcUrl;
-            probeReferer = pageUrl;
           } else {
             sendResponse({
               ok: false,
@@ -802,6 +839,13 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         if (isCanonicalVideoSitePage(pageUrl)) {
           targetUrl = pageUrl;
           kind = "page_url";
+        } else if (isDirectNonBlobHttpUrl(msg.srcUrl)) {
+          targetUrl = msg.srcUrl;
+          const detected = isMediaResourceUrl(targetUrl, null);
+          kind = detected === "hls" ? "hls" : detected === "dash" ? "dash" : "direct_http";
+          const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : detected || "mp4";
+          hint = filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt);
+          referer = pageUrl;
         } else if (cardVideoUrl) {
           targetUrl = cardVideoUrl;
           kind = "page_url";
@@ -813,11 +857,18 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
             const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : sniffed.kind || "mp4";
             hint = filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt);
             referer = sniffed.referer || pageUrl;
-          } else if (msg.srcUrl && !msg.srcUrl.startsWith("blob:")) {
-            targetUrl = msg.srcUrl;
-            kind = "direct_http";
-            hint = filenameFromTitle(pageTitle, "mp4") || filenameFromUrl(targetUrl, "mp4");
+          } else if (msg.postPageUrl && /^https?:\/\//i.test(msg.postPageUrl)) {
+            targetUrl = msg.postPageUrl;
+            kind = "page_url";
+            hint = filenameFromTitle(pageTitle, "mp4");
             referer = pageUrl;
+          } else if (isFeedOrHomeLandingPage(pageUrl)) {
+            sendResponse({
+              ok: false,
+              userHint: "请先播放 1 秒再点下载",
+              error: "当前为信息流首页，请先点击播放该视频 1 秒后再点下载，或进入单条视频详情页"
+            });
+            return;
           } else {
             targetUrl = pageUrl;
             kind = "page_url";

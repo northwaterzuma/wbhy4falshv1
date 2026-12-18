@@ -66,7 +66,13 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         YtDlpErrorCategory::IpBlocked
     } else if lower.contains("cookies are no longer valid") || lower.contains("http error 401") || lower.contains("session expired") {
         YtDlpErrorCategory::AuthRejected
-    } else if lower.contains("private video") || lower.contains("members-only") || lower.contains("sign in to view") || lower.contains("age-restricted") {
+    } else if lower.contains("private video")
+        || lower.contains("members-only")
+        || lower.contains("sign in to view")
+        || lower.contains("age-restricted")
+        || lower.contains("passport.weibo.com/visitor")
+        || lower.contains("weibo.com/visitor")
+    {
         YtDlpErrorCategory::AuthRequired
     } else if lower.contains("requested format is not available") || lower.contains("format not found") {
         YtDlpErrorCategory::FormatUnavailable
@@ -86,12 +92,17 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         None
     };
 
+    let is_weibo_visitor = lower.contains("passport.weibo.com/visitor")
+        || lower.contains("weibo.com/visitor");
     let message = match category {
         YtDlpErrorCategory::IpBlocked => {
             "当前代理/出口 IP 被目标站点接口 HTTP 403 风控拦截（仅返回缩略图或拒绝访问）；请切换干净代理节点，或在选项中配置登录态 cookies.txt 后重试".to_string()
         }
         YtDlpErrorCategory::BotBlocked => {
             "目标站点触发人机验证或登录校验（PO Token / BotGuard）；请切换干净代理节点或在选项中配置登录态 cookies.txt 后重试".to_string()
+        }
+        YtDlpErrorCategory::AuthRequired if is_weibo_visitor => {
+            "微博触发访客/登录校验（或抓取到首页链接而非单条视频）；请先播放视频 1 秒后再点击下载按钮，或打开单条视频页（/tv/show/...），或在设置中配置 cookies.txt 后重试".to_string()
         }
         _ => format!("Media pipeline classified error as {:?}", category),
     };
