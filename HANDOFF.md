@@ -405,6 +405,14 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50285732162` 中 Contract Suite（`25/25`）、`windows-latest`（`155103135024`）与 `ubuntu-latest`（`155103135155`）均 `success` 且 **131 passed across 40 binaries, max_failed=0, warns=0**（`macos-latest` 归档检查时 `in_progress`）；`verify_v053_release.py` 实测 `PE_SUBSYSTEM rustcatch.exe=2`、`register-host` 清单无 `\\?\`、`doctor --verify-components` 正常、`ui prompt-download` 正常、GUI `WorkingSet_MB=115.24`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V053_RELEASE.md](docs/handoff/HANDOFF_V053_RELEASE.md)。
 
+## v0.6.0 发布：网页浮动条 & 下载信息窗 IDM 风格视频分辨率选择（2026-12-18）
+
+- 提交与标签：`6f8651e` 已发布正式版 [`v0.6.0`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.6.0)（Release Run `50288629348`, Job `155112840140`, 5m7s `success`，`rustcatch-win64-portable.zip` 大小 **213,719,502 B** / `203.82 MB`，SHA-256 `c81784bdb98ba4582aea9e93ed6d40e6013880122a11a0aef2d1cf489ac12fb0`）。
+- 本轮改动：在 `proc.rs`/`runner.rs` 新增受控 `yt-dlp --dump-single-json` 清晰度探测（5 分钟 TTL 缓存）、`parse_ytdlp_formats_json` 按分辨率/高帧率分组与 `format_expr` 对 `max_height`/`selected_format_ids`/`AudioOnly` 的真实路由；在 `ui.rs`/`app.rs` 为 `DownloadInfo` 增加非阻塞后台探测与 `画质 / 分辨率` 下拉框；在 `ipc_dispatch.rs`/`cli/src/lib.rs`/`agent.md` 接入非阻塞 `media.formats` 与 `--max-height`/`--format-id`/`--audio-only`；在 `nmhost` 与 `extension/{background,video}.js` 将浮动条升级为 `↓ 用 RustCatch 下载 ▾` IDM 式分辨率下拉菜单（秒开预设并原地升级为站点真实清晰度）。
+- CI 与本机解包实测：`main` Run `50288621789` 4/4 `success`——契约套件（`25/25`）与 **Windows (`155112928085`)、Ubuntu (`155112928064`)、macOS arm64 (`155112928189`) 三平台均 134 passed across 40 binaries, max_failed=0, warns=0**；`verify_v060_release.py` 实测 `PE_SUBSYSTEM=2`、`ui prompt-download --max-height 720` 正常、`WorkingSet_MB=114.31`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`、`media formats` 首次 `2906 ms` 返 5 档格式/二次 `19 ms` 命中缓存，`task add --max-height 480 --wait` 实测落盘 `69,122,407 B` 并经 `ffprobe` 校验确为 **`av1 852x480 + aac`**。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V060_RELEASE.md](docs/handoff/HANDOFF_V060_RELEASE.md)。
+
+
 
 
 
