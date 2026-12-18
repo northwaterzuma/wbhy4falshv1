@@ -74,8 +74,8 @@
     dlBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      const targetVideo = findBestVisibleVideo();
-      const srcUrl = targetVideo ? (targetVideo.currentSrc || targetVideo.src || null) : null;
+      const targetEl = findBestVisibleVideo();
+      const meta = extractVideoMetadata(targetEl);
       if (statusResetTimer) {
         clearTimeout(statusResetTimer);
         statusResetTimer = null;
@@ -85,7 +85,8 @@
       chrome.runtime.sendMessage(
         {
           type: "rustcatch.download_video",
-          srcUrl,
+          srcUrl: meta.srcUrl,
+          videoPageUrl: meta.videoPageUrl,
           pageUrl: location.href,
           title: document.title || "",
           promptDialog: true
@@ -115,26 +116,84 @@
     return barEl;
   }
 
+  function collectCandidateElements(root, depth, out) {
+    if (!root || depth > 6) return;
+    if (root.querySelectorAll) {
+      const direct = root.querySelectorAll(
+        "video, bwp-video, .wbpv-video-wrap, .wbpv-tech, .vue-video-player, .bpx-player-video-area"
+      );
+      for (const el of direct) {
+        out.push(el);
+      }
+      const all = root.querySelectorAll("*");
+      for (const el of all) {
+        if (el.shadowRoot) {
+          collectCandidateElements(el.shadowRoot, depth + 1, out);
+        }
+      }
+    }
+  }
+
+  function isElementHidden(el) {
+    const cs = window.getComputedStyle(el);
+    return cs.display === "none" || cs.visibility === "hidden";
+  }
+
+  function extractVideoMetadata(targetEl) {
+    let srcUrl = null;
+    let videoPageUrl = null;
+    if (targetEl) {
+      const videoEl =
+        targetEl.tagName === "VIDEO"
+          ? targetEl
+          : (targetEl.querySelector && targetEl.querySelector("video")) || null;
+      if (videoEl) {
+        srcUrl = videoEl.currentSrc || videoEl.src || null;
+      }
+      const card =
+        targetEl.closest(
+          'article, [role="article"], [class*="Feed"], [class*="card"], .wbpv-video-wrap'
+        ) || targetEl.parentElement;
+      if (card && card.querySelectorAll) {
+        const anchors = card.querySelectorAll("a[href]");
+        for (const a of anchors) {
+          const href = a.href || "";
+          if (
+            href.includes("/tv/show/") ||
+            href.includes("video.weibo.com") ||
+            href.includes("/video/BV") ||
+            href.includes("/watch?v=") ||
+            href.includes("/shorts/")
+          ) {
+            videoPageUrl = href;
+            break;
+          }
+        }
+      }
+    }
+    return { srcUrl, videoPageUrl };
+  }
+
   function findBestVisibleVideo() {
-    const videos = document.querySelectorAll("video");
+    const candidates = [];
+    collectCandidateElements(document, 0, candidates);
     let best = null;
-    let bestArea = 0;
+    let bestScore = 0;
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
-    for (const v of videos) {
+    for (const v of candidates) {
       const rect = v.getBoundingClientRect();
       if (rect.width < 180 || rect.height < 100) continue;
       if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
-      const cs = window.getComputedStyle(v);
-      if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) {
-        continue;
-      }
+      if (isElementHidden(v)) continue;
       const visW = Math.min(rect.right, vw) - Math.max(rect.left, 0);
       const visH = Math.min(rect.bottom, vh) - Math.max(rect.top, 0);
       const area = visW * visH;
-      if (area > bestArea) {
-        bestArea = area;
+      const isNativeMedia = v.tagName === "VIDEO" || v.tagName === "BWP-VIDEO";
+      const score = area * (isNativeMedia ? 1.25 : 1.0);
+      if (score > bestScore) {
+        bestScore = score;
         best = v;
       }
     }

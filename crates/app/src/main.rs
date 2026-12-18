@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use mdm_app::RustCatchDesktopApp;
 use mdm_app::clipboard::{ClipboardWatcher, extract_downloadable_clipboard_url};
 use mdm_app::theme::format_speed;

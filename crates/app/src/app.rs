@@ -204,6 +204,14 @@ impl eframe::App for RustCatchDesktopApp {
                         .desired_width(280.0)
                         .hint_text("输入下载直链或视频页面地址"),
                 );
+                if !self.add_url_input.is_empty()
+                    && ui
+                        .small_button("×")
+                        .on_hover_text("清空地址栏")
+                        .clicked()
+                {
+                    self.add_url_input.clear();
+                }
                 if ui
                     .add_enabled(states.can_add, egui::Button::new("添加地址 (Add URL)"))
                     .clicked()

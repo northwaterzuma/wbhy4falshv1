@@ -69,10 +69,21 @@ function isCanonicalVideoSitePage(rawUrl) {
         return true;
       }
     }
-    if ((host === "bilibili.com" || host.endsWith(".bilibili.com")) && p.startsWith("/video/")) {
+    if ((host === "bilibili.com" || host.endsWith(".bilibili.com")) && (p.startsWith("/video/") || p.startsWith("/bangumi/play/"))) {
       return true;
     }
-    if (host === "b23.tv" || host.endsWith(".vimeo.com") || host === "vimeo.com") {
+    if (host === "b23.tv" && p.length > 1) return true;
+    if (host === "video.weibo.com") return true;
+    if ((host === "weibo.com" || host.endsWith(".weibo.com")) && (p.startsWith("/tv/show/") || p.startsWith("/show"))) {
+      return true;
+    }
+    if (host === "t.cn" && p.length > 1) return true;
+    if ((host === "douyin.com" || host.endsWith(".douyin.com")) && p.startsWith("/video/")) return true;
+    if ((host === "tiktok.com" || host.endsWith(".tiktok.com")) && p.includes("/video/")) return true;
+    if ((host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) && p.includes("/status/")) {
+      return true;
+    }
+    if (host.endsWith(".vimeo.com") || host === "vimeo.com") {
       return true;
     }
   } catch (_) {}
@@ -587,12 +598,22 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
       }
       if (msg.type === "rustcatch.download_video") {
         const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
-        const isVideoSite = isCanonicalVideoSitePage(pageUrl);
-        const targetUrl = isVideoSite ? pageUrl : (msg.srcUrl || pageUrl);
-        const kind =
-          isVideoSite || !targetUrl || targetUrl.startsWith("blob:")
-            ? "page_url"
-            : "direct_http";
+        const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
+        let targetUrl;
+        let kind;
+        if (isCanonicalVideoSitePage(pageUrl)) {
+          targetUrl = pageUrl;
+          kind = "page_url";
+        } else if (cardVideoUrl) {
+          targetUrl = cardVideoUrl;
+          kind = "page_url";
+        } else if (msg.srcUrl && !msg.srcUrl.startsWith("blob:")) {
+          targetUrl = msg.srcUrl;
+          kind = "direct_http";
+        } else {
+          targetUrl = pageUrl;
+          kind = "page_url";
+        }
         const hint = kind === "direct_http" ? filenameFromUrl(targetUrl, "mp4") : "";
         const promptDialog = msg.promptDialog !== false;
         const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog);

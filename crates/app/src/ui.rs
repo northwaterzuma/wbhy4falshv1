@@ -1027,6 +1027,14 @@ impl RustCatchDesktopApp {
         }
     }
 
+    pub(crate) fn looks_like_concatenated_url(trimmed: &str) -> bool {
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = lower.get(8..).unwrap_or("");
+        ["http://", "https://", "http//", "https//", "ftp://", "ftps://"]
+            .iter()
+            .any(|marker| rest.contains(marker))
+    }
+
     /// Validates the address bar and opens the UI-03 download-info dialog.
     /// No task is created before the user confirms the download info.
     pub fn prepare_add_url(&mut self, raw_url: &str) -> bool {
@@ -1034,6 +1042,11 @@ impl RustCatchDesktopApp {
         self.dialog_error = None;
         if trimmed.is_empty() {
             self.dialog_error = Some("请输入 HTTP/HTTPS/FTP/FTPS 直链或视频页面地址".to_string());
+            return false;
+        }
+        if Self::looks_like_concatenated_url(trimmed) {
+            self.dialog_error =
+                Some("地址栏疑似拼接了多个网址，请先清空输入框再重新粘贴单个链接".to_string());
             return false;
         }
         let parsed = match url::Url::parse(trimmed) {
@@ -1058,6 +1071,8 @@ impl RustCatchDesktopApp {
         }
 
         let identity = extract_youtube_identity(trimmed);
+        let is_media_site = identity.is_some()
+            || select_download_engine(trimmed, None, DownloadEngineMode::Auto) == "ytdlp";
         let file_name = if let Some((_, media_id)) = &identity {
             format!("youtube_{}.mp4", safe_file_stem(media_id))
         } else {
@@ -1069,6 +1084,8 @@ impl RustCatchDesktopApp {
             let stem = safe_file_stem(&last_segment);
             if stem.contains('.') {
                 stem
+            } else if is_media_site {
+                format!("{}.mp4", stem)
             } else {
                 format!("{}.bin", stem)
             }
@@ -1083,7 +1100,7 @@ impl RustCatchDesktopApp {
         self.pending_prompt_source = None;
         self.pending_url = trimmed.to_string();
         self.pending_category =
-            infer_category_with_rules(&file_name, identity.is_some(), &self.category_rules);
+            infer_category_with_rules(&file_name, is_media_site, &self.category_rules);
         self.pending_file_name = file_name;
         self.pending_directory = default_download_directory();
         self.pending_queue_id = "main".to_string();
@@ -1204,6 +1221,7 @@ impl RustCatchDesktopApp {
                 self.add_url_history.remove(0);
             }
         }
+        self.add_url_input.clear();
 
         if self.pending_start_now {
             let rev = self
@@ -2088,9 +2106,11 @@ impl RustCatchDesktopApp {
             } else if reveal {
                 std::process::Command::new("explorer").arg(path).spawn()
             } else {
+                use std::os::windows::process::CommandExt;
                 std::process::Command::new("cmd")
                     .args(["/C", "start", ""])
                     .arg(path)
+                    .creation_flags(0x0800_0000)
                     .spawn()
             }
         }

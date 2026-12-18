@@ -575,11 +575,20 @@ fn is_fragment(name: &str, stem: &str) -> bool {
     !digits.is_empty() && rest[digits.len()..].starts_with('.')
 }
 
+fn apply_no_window(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        _cmd.creation_flags(0x0800_0000);
+    }
+}
+
 fn probe_has_audio(ffprobe: &Path, file: &Path) -> bool {
-    Command::new(ffprobe)
-        .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
-        .arg(file)
-        .output()
+    let mut cmd = Command::new(ffprobe);
+    cmd.args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+        .arg(file);
+    apply_no_window(&mut cmd);
+    cmd.output()
         .map(|out| {
             String::from_utf8_lossy(&out.stdout)
                 .lines()
@@ -1114,6 +1123,7 @@ fn handle_request(
         );
 
         let mut command = Command::new(&spec.executable);
+        apply_no_window(&mut command);
         command.args(&spec.args);
         command.env_clear();
         for key in ["SystemRoot", "TEMP", "TMP"] {

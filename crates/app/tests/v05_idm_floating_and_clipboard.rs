@@ -158,3 +158,40 @@ fn browser_integration_dialog_and_clipboard_config_persistence_roundtrip() {
         assert!(app.browser_auto_start_without_dialog);
     }
 }
+
+#[test]
+fn prepare_add_url_rejects_concatenated_urls() {
+    let dir = temp_dir("rustcatch-v051-concat-url");
+    let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    let mangled = "https://www.yohttps//www.bilibili.com/video/BV1cckXzrEo9?t=0.0utube.com%2Fshorts%2FeSE5mmB5l2k%3Ffeature%3Dshare";
+    assert!(!app.prepare_add_url(mangled));
+    let err = app.dialog_error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("拼接"),
+        "expected concatenation error hint, got: {:?}",
+        err
+    );
+}
+
+#[test]
+fn bilibili_url_routes_to_video_category_and_clears_address_bar() {
+    let dir = temp_dir("rustcatch-v051-bili-clear");
+    let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    let bili = "https://www.bilibili.com/video/BV1cckXzrEo9?t=0.0";
+    assert!(app.prepare_add_url(bili));
+    assert_eq!(app.open_dialog, Some(UiDialog::DownloadInfo));
+    assert!(
+        app.pending_file_name.ends_with(".mp4"),
+        "expected .mp4 filename for Bilibili video, got {}",
+        app.pending_file_name
+    );
+    assert_eq!(app.pending_category, "视频 (Video)");
+
+    app.pending_start_now = false;
+    assert!(app.confirm_pending_download());
+    assert!(
+        app.add_url_input.is_empty(),
+        "expected address bar to be cleared after confirm_pending_download, got {:?}",
+        app.add_url_input
+    );
+}
