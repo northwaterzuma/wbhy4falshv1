@@ -65,7 +65,12 @@ pub fn select_download_engine(
         return "native_ftp";
     }
     let path_lower = parsed.path().to_ascii_lowercase();
-    if path_lower.ends_with(".m3u8") || path_lower.ends_with(".mpd") {
+    let query_lower = parsed.query().unwrap_or("").to_ascii_lowercase();
+    if path_lower.contains(".m3u8")
+        || path_lower.contains(".mpd")
+        || query_lower.contains(".m3u8")
+        || query_lower.contains(".mpd")
+    {
         return "ytdlp";
     }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
@@ -106,6 +111,7 @@ pub struct StartRequest {
     pub network_mode: String,
     pub proxy_url: Option<String>,
     pub ytdlp_cookies_file: Option<String>,
+    pub referer: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -291,14 +297,16 @@ impl WorkerHandle {
         network_mode: &str,
         proxy_url: Option<&str>,
         cookies_file: Option<&str>,
+        referer: Option<&str>,
     ) -> Result<MediaProbeResult, String> {
         let trimmed = url.trim();
         let normalized_net = normalize_network_mode(network_mode);
         let cache_key = format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
             trimmed,
             normalized_net,
-            proxy_url.unwrap_or("").trim()
+            proxy_url.unwrap_or("").trim(),
+            referer.unwrap_or("").trim()
         );
         if let Ok(mut guard) = self.format_probe_cache.lock() {
             if let Some((ts, cached_res)) = guard.get(&cache_key)
@@ -316,6 +324,7 @@ impl WorkerHandle {
             &normalized_net,
             proxy_url,
             cookies_file,
+            referer,
             &self.component_cache,
         )?;
         if let Ok(mut guard) = self.format_probe_cache.lock() {
@@ -330,6 +339,7 @@ impl WorkerHandle {
         network_mode: String,
         proxy_url: Option<String>,
         cookies_file: Option<String>,
+        referer: Option<String>,
     ) -> Receiver<Result<MediaProbeResult, String>> {
         let (tx, rx) = mpsc::channel();
         let handle = self.clone();
@@ -340,6 +350,7 @@ impl WorkerHandle {
                 &network_mode,
                 proxy_url.as_deref(),
                 cookies_file.as_deref(),
+                referer.as_deref(),
             );
             let _ = tx.send(res);
             if let Some(cb) = wake_cb.lock().ok().and_then(|g| g.clone()) {
@@ -952,6 +963,7 @@ fn probe_media_formats_with_locked_ytdlp(
     normalized_net_mode: &str,
     proxy_url: Option<&str>,
     cookies_file: Option<&str>,
+    referer: Option<&str>,
     cache: &ComponentVerificationCache,
 ) -> Result<MediaProbeResult, String> {
     let root = install_root();
@@ -978,6 +990,7 @@ fn probe_media_formats_with_locked_ytdlp(
         YtdlpCommandOptions {
             proxy_arg: ytdlp_proxy_arg,
             cookies_file: cookies_path.as_deref(),
+            referer,
         },
         page_url,
     )
@@ -1233,6 +1246,15 @@ fn handle_native_http_request(
     cfg.max_connections = request.max_connections.clamp(1, 16);
     cfg.network_mode = normalize_network_mode(&request.network_mode);
     cfg.proxy_url = request.proxy_url.clone();
+    if let Some(r) = request
+        .referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.extra_headers
+            .insert("Referer".to_string(), r.to_string());
+    }
 
     let net_note = match cfg.effective_proxy_url() {
         Some(p) => format!("{} ({})", cfg.network_mode, redact_proxy_url(p)),
@@ -1641,6 +1663,7 @@ fn handle_request(
             YtdlpCommandOptions {
                 proxy_arg: ytdlp_proxy_arg,
                 cookies_file: cookies_path.as_deref(),
+                referer: request.referer.as_deref(),
             },
             &format_expr(request.media_intent.as_ref()),
             &output_template(&request, &out_dir),
@@ -1962,6 +1985,7 @@ mod tests {
             network_mode: "system".to_string(),
             proxy_url: None,
             ytdlp_cookies_file: None,
+            referer: None,
         });
 
         let mut failure = None;
@@ -2006,6 +2030,7 @@ mod tests {
             network_mode: "system".to_string(),
             proxy_url: None,
             ytdlp_cookies_file: None,
+            referer: None,
         };
         assert_eq!(
             output_template(&request, &resolved),

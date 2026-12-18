@@ -174,6 +174,7 @@ fn test_ytdlp_probe_command_builds_dump_json_and_rejects_unsafe_url() {
         YtdlpCommandOptions {
             proxy_arg: Some("http://127.0.0.1:7890"),
             cookies_file: None,
+            referer: None,
         },
         "https://www.youtube.com/watch?v=abc123",
     )
@@ -211,6 +212,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
         YtdlpCommandOptions {
             proxy_arg: Some(""),
             cookies_file: None,
+            referer: None,
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -229,6 +231,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
         YtdlpCommandOptions {
             proxy_arg: None,
             cookies_file: None,
+            referer: None,
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -246,6 +249,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
         YtdlpCommandOptions {
             proxy_arg: Some("http://127.0.0.1:7897"),
             cookies_file: Some(Path::new("C:/Users/admin/cookies.txt")),
+            referer: None,
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -263,6 +267,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
         YtdlpCommandOptions {
             proxy_arg: None,
             cookies_file: Some(Path::new("--exec=calc")),
+            referer: None,
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -380,4 +385,76 @@ fn test_component_verification_cache_avoids_redundant_hashing_and_detects_tamper
     assert_eq!(cache.hash_computations(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_ytdlp_command_and_probe_honor_valid_referer_and_reject_unsafe_referer() {
+    use mdm_tools::{
+        YtdlpCommandOptions, build_ytdlp_command_with_options, build_ytdlp_probe_command,
+    };
+
+    let dl = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: None,
+            cookies_file: None,
+            referer: Some("https://missav.ws/dm86/en/dasd-476"),
+        },
+        "bv*+ba/b",
+        "%(id)s.%(ext)s",
+        "https://cdn.example.com/hls/master.m3u8?token=abc",
+        4,
+    )
+    .unwrap();
+    let ridx = dl.args.iter().position(|a| a == "--referer").unwrap();
+    assert_eq!(dl.args[ridx + 1], "https://missav.ws/dm86/en/dasd-476");
+
+    let probe = build_ytdlp_probe_command(
+        Path::new("yt-dlp.exe"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            proxy_arg: None,
+            cookies_file: None,
+            referer: Some("https://example.org/watch/123"),
+        },
+        "https://cdn.example.com/hls/master.m3u8",
+    )
+    .unwrap();
+    let pidx = probe.args.iter().position(|a| a == "--referer").unwrap();
+    assert_eq!(probe.args[pidx + 1], "https://example.org/watch/123");
+
+    for bad_ref in ["--exec=calc", "javascript:alert(1)", "ftp://example.com"] {
+        assert!(
+            build_ytdlp_command_with_options(
+                Path::new("yt-dlp.exe"),
+                Path::new("ffmpeg"),
+                Path::new("deno.exe"),
+                YtdlpCommandOptions {
+                    proxy_arg: None,
+                    cookies_file: None,
+                    referer: Some(bad_ref),
+                },
+                "bv*+ba/b",
+                "%(id)s.%(ext)s",
+                "https://cdn.example.com/hls/master.m3u8",
+                4,
+            )
+            .is_err()
+        );
+        assert!(
+            build_ytdlp_probe_command(
+                Path::new("yt-dlp.exe"),
+                Path::new("deno.exe"),
+                YtdlpCommandOptions {
+                    proxy_arg: None,
+                    cookies_file: None,
+                    referer: Some(bad_ref),
+                },
+                "https://cdn.example.com/hls/master.m3u8",
+            )
+            .is_err()
+        );
+    }
 }

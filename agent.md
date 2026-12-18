@@ -49,7 +49,7 @@
 ## 三、全量命令与参数速查（1:1 覆盖所有软件交互）
 
 ### 1. `task` —— 下载任务全生命周期管理
-- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
+- `task add <url> [--filename <name>] [--out-dir <dir>] [--category <cat>] [--queue <id>] [--connections <1..16>] [--engine <auto|native|ftp|ytdlp>] [--max-height <2160|1080|720|...>] [--format-id <id>] [--audio-only] [--referer <url>] [--queued] [--idempotency-key <key>] [--wait] [--timeout-sec <N>]`
   - 默认立即启动下载；传 `--queued` 仅入队不启动；传 `--wait` 阻塞直到 `Completed`/`Failed`/`Cancelled`。
   - **支持协议与认证**：
     - `http://` / `https://`：支持 HTTP `Basic` 与 RFC 7616 `SHA-256` `Digest` 认证（可在 URL 中携带 `user:pass@`；跨站重定向自动剥离 `Authorization`/`Cookie` 与凭据，JSONL 对话日志中 `Authorization` 与 `PASS` 自动脱敏；仅支持 SSPI 协议且无 Basic/Digest 时清晰拒绝）。
@@ -70,7 +70,7 @@
 
 ### 2. `media` —— 媒体路由与探测
 - `media inspect <url>`：返回将被路由的引擎（`native_http`、`native_ftp` 或 `ytdlp`）、YouTube 标准化 ID 与推荐文件名。
-- `media formats <url>`：调用受控 `yt-dlp --dump-single-json` 探测视频可用清晰度/帧率/编码/预估体积与仅音频档位（带 5 分钟会话缓存）。
+- `media formats <url> [--referer <url>]`：调用受控 `yt-dlp --dump-single-json` 探测视频可用清晰度/帧率/编码/预估体积与仅音频档位（带 5 分钟会话缓存，可选传入 `Referer` 请求头）。
 
 ### 3. `batch` —— 批量导入与脱敏导出
 - `batch add --file <urls.txt> [--queue <id>] [--start-now]`：按行校验并去重导入 URL 列表。
@@ -99,7 +99,7 @@
 - `ui status`：查看当前选中的分类、打开的弹窗、状态栏摘要与托盘隐藏状态（`hidden_to_tray`）。
 - `ui select-category <category>`：切换主窗口分类过滤（如 `"已完成 (Finished)"`）。
 - `ui open-dialog <add|info|options|scheduler|grabber|zip|browser|log|about>`：唤起对应界面弹窗。
-- `ui prompt-download <url> [--filename <name>] [--out-dir <dir>] [--max-height <px>] [--format-id <id>] [--audio-only]`：从托盘恢复并置顶主窗口，立即弹出预填好地址、文件名与画质/分辨率选择的“下载信息”确认框（供浏览器扩展/外部脚本实现 IDM 式一键弹框）。
+- `ui prompt-download <url> [--filename <name>] [--out-dir <dir>] [--max-height <px>] [--format-id <id>] [--audio-only] [--referer <url>]`：从托盘恢复并置顶主窗口，立即弹出预填好地址、文件名与画质/分辨率选择的“下载信息”确认框（供浏览器扩展/外部脚本实现 IDM 式一键弹框）。
 - `ui close-dialog`：关闭当前弹窗。
 - `ui show`：从托盘显示并恢复主窗口焦点。
 - `ui hide`：将主窗口隐藏到系统托盘后台常驻。

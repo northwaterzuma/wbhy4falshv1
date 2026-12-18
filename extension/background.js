@@ -11,10 +11,28 @@ const KNOWN_REPLAYABLE_EXTENSIONS = [
   ".apk", ".deb", ".rpm", ".pdf", ".mp4", ".mkv", ".webm", ".mp3", ".flac"
 ];
 const MAX_CANDIDATES_PER_TAB = 100;
+const MAX_REFERER_TRACK = 500;
 
 const tabNavEpoch = new Map(); // tabId -> nav_epoch integer
 const tabMediaCandidates = new Map(); // tabId -> Map<url, candidate>
+const requestRefererById = new Map(); // requestId -> referer string
 let autoInterceptEnabled = true;
+
+function trackRequestReferer(requestId, referer) {
+  if (!requestId || !referer) return;
+  if (requestRefererById.size >= MAX_REFERER_TRACK) {
+    const oldestKey = requestRefererById.keys().next().value;
+    if (oldestKey !== undefined) requestRefererById.delete(oldestKey);
+  }
+  requestRefererById.set(requestId, referer);
+}
+
+function takeRequestReferer(requestId) {
+  if (!requestId) return null;
+  const val = requestRefererById.get(requestId) || null;
+  requestRefererById.delete(requestId);
+  return val;
+}
 
 function getNavEpoch(tabId) {
   return tabNavEpoch.get(tabId) || 1;
@@ -102,8 +120,19 @@ function isMediaResourceUrl(url, headers) {
       return null;
     }
     const lowerPath = parsed.pathname.toLowerCase();
-    if (lowerPath.endsWith(".m3u8")) return "hls";
-    if (lowerPath.endsWith(".mpd")) return "dash";
+    // Ignore media segments, subtitle tracks, keys, and images so playlist detection stays clean.
+    if (
+      lowerPath.endsWith(".ts") ||
+      lowerPath.endsWith(".m4s") ||
+      lowerPath.endsWith(".vtt") ||
+      lowerPath.endsWith(".srt") ||
+      lowerPath.endsWith(".key")
+    ) {
+      return null;
+    }
+    const lowerPathAndQuery = `${lowerPath}${parsed.search.toLowerCase()}`;
+    if (lowerPathAndQuery.includes(".m3u8")) return "hls";
+    if (lowerPathAndQuery.includes(".mpd")) return "dash";
     if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v")) return "mp4";
     if (lowerPath.endsWith(".webm")) return "webm";
   } catch (_) {
@@ -112,6 +141,7 @@ function isMediaResourceUrl(url, headers) {
   if (Array.isArray(headers)) {
     const ct = headers.find((h) => h.name && h.name.toLowerCase() === "content-type");
     const val = (ct && ct.value ? ct.value : "").toLowerCase();
+    if (val.includes("video/mp2t")) return null;
     if (val.includes("application/vnd.apple.mpegurl") || val.includes("application/x-mpegurl")) return "hls";
     if (val.includes("application/dash+xml")) return "dash";
     if (val.startsWith("video/")) return val.slice(6).split(";")[0] || "video";
@@ -319,7 +349,8 @@ async function sendDirectTaskToCore(
   pageUrl,
   kind = "direct_http",
   promptDialog = true,
-  qualityOpts = null
+  qualityOpts = null,
+  referer = null
 ) {
   const rid = nativeClient.nextId("task");
   const ok = await nativeClient.ensureConnected();
@@ -348,6 +379,9 @@ async function sendDirectTaskToCore(
     media_intent: null,
     prompt_dialog: Boolean(promptDialog)
   };
+  if (referer && typeof referer === "string" && referer.trim()) {
+    payload.referer = referer.trim();
+  }
   if (qualityOpts && typeof qualityOpts === "object") {
     if (qualityOpts.maxHeight) payload.max_height = Number(qualityOpts.maxHeight);
     if (qualityOpts.formatId) payload.format_id = String(qualityOpts.formatId);
@@ -380,18 +414,22 @@ async function sendDirectTaskToCore(
   };
 }
 
-async function fetchMediaFormats(targetUrl) {
+async function fetchMediaFormats(targetUrl, referer = null) {
   const ok = await nativeClient.ensureConnected();
   if (!ok) {
     return { ok: false, error: nativeClient.lastError || "Native host disconnected" };
   }
   try {
+    const payload = { url: targetUrl };
+    if (referer && typeof referer === "string" && referer.trim()) {
+      payload.referer = referer.trim();
+    }
     const resp = await nativeClient.send({
       version: 1,
       request_id: nativeClient.nextId("fmt"),
       idempotency_key: nativeClient.nextId("fmt-idem"),
       op: "media.formats",
-      payload: { url: targetUrl }
+      payload
     });
     if (resp && resp.status === "ok" && resp.data) {
       return {
@@ -532,6 +570,48 @@ function filenameFromUrl(rawUrl, fallbackExt) {
   return `media.${fallbackExt || "bin"}`;
 }
 
+function filenameFromTitle(rawTitle, fallbackExt = "mp4") {
+  if (!rawTitle || typeof rawTitle !== "string") return "";
+  const cleaned = rawTitle
+    .replace(/[\\/:*?"<>|\r\n]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[.\s_]+|[.\s_]+$/g, "")
+    .slice(0, 96)
+    .trim();
+  if (!cleaned) return "";
+  return `${cleaned}.${fallbackExt || "mp4"}`;
+}
+
+function scoreMediaCandidate(cand) {
+  let score = 50;
+  if (cand.kind === "hls") score = 100;
+  else if (cand.kind === "dash") score = 90;
+  else if (cand.kind === "mp4") score = 60;
+  const u = (cand.url || "").toLowerCase();
+  if (cand.kind === "hls") {
+    if (u.includes("master") || u.includes("playlist") || u.includes("index")) score += 25;
+    if (u.includes("chunklist") || /\/(240|360|480|720|1080)p\//.test(u)) score -= 10;
+  }
+  return score;
+}
+
+function pickBestSniffedMedia(tabId) {
+  if (tabId == null || !tabMediaCandidates.has(tabId)) return null;
+  const epoch = getNavEpoch(tabId);
+  let best = null;
+  let bestScore = -1;
+  for (const cand of tabMediaCandidates.get(tabId).values()) {
+    if (cand.navEpoch !== epoch) continue;
+    const score = scoreMediaCandidate(cand);
+    if (!best || score > bestScore || (score === bestScore && (cand.ts || 0) >= (best.ts || 0))) {
+      best = cand;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
   chrome.storage.local.get({ autoInterceptEnabled: true }, (items) => {
     autoInterceptEnabled = Boolean(items.autoInterceptEnabled);
@@ -554,8 +634,43 @@ if (typeof chrome !== "undefined" && chrome.tabs) {
 }
 
 if (typeof chrome !== "undefined" && chrome.webRequest) {
+  if (chrome.webRequest.onBeforeSendHeaders) {
+    const captureHeaders = (details) => {
+      if (details.tabId < 0) return;
+      let ref = details.initiator || null;
+      if (Array.isArray(details.requestHeaders)) {
+        const refHeader = details.requestHeaders.find(
+          (h) => h.name && h.name.toLowerCase() === "referer"
+        );
+        if (refHeader && refHeader.value) ref = refHeader.value;
+      }
+      if (ref) trackRequestReferer(details.requestId, ref);
+    };
+    try {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        captureHeaders,
+        { urls: ["http://*/*", "https://*/*"] },
+        ["requestHeaders", "extraHeaders"]
+      );
+    } catch (_) {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        captureHeaders,
+        { urls: ["http://*/*", "https://*/*"] },
+        ["requestHeaders"]
+      );
+    }
+  }
+  if (chrome.webRequest.onErrorOccurred) {
+    chrome.webRequest.onErrorOccurred.addListener(
+      (details) => {
+        takeRequestReferer(details.requestId);
+      },
+      { urls: ["http://*/*", "https://*/*"] }
+    );
+  }
   chrome.webRequest.onResponseStarted.addListener(
     (details) => {
+      const reqReferer = takeRequestReferer(details.requestId) || details.initiator || null;
       if (details.tabId < 0) return;
       const kind = isMediaResourceUrl(details.url, details.responseHeaders);
       if (!kind) return;
@@ -571,6 +686,7 @@ if (typeof chrome !== "undefined" && chrome.webRequest) {
         url: details.url,
         kind,
         filename: filenameFromUrl(details.url, kind),
+        referer: reqReferer,
         navEpoch: getNavEpoch(details.tabId),
         ts: Date.now()
       });
@@ -644,34 +760,71 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
       if (msg.type === "rustcatch.probe_formats") {
         const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
         const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
-        const targetUrl = isCanonicalVideoSitePage(pageUrl) ? pageUrl : (cardVideoUrl || pageUrl);
-        if (!targetUrl || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
+        let probeUrl = null;
+        let probeReferer = null;
+        if (isCanonicalVideoSitePage(pageUrl)) {
+          probeUrl = pageUrl;
+        } else if (cardVideoUrl) {
+          probeUrl = cardVideoUrl;
+        } else {
+          const sniffed = sender.tab ? pickBestSniffedMedia(sender.tab.id) : null;
+          if (sniffed) {
+            probeUrl = sniffed.url;
+            probeReferer = sniffed.referer || pageUrl;
+          } else if (msg.srcUrl && !msg.srcUrl.startsWith("blob:")) {
+            probeUrl = msg.srcUrl;
+            probeReferer = pageUrl;
+          } else {
+            sendResponse({
+              ok: false,
+              noStreamYet: true,
+              error: "请先播放视频 1 秒后再点下载（以便捕获真实视频流）"
+            });
+            return;
+          }
+        }
+        if (!probeUrl || (!probeUrl.startsWith("http://") && !probeUrl.startsWith("https://"))) {
           sendResponse({ ok: false, error: "Invalid page URL" });
           return;
         }
-        const res = await fetchMediaFormats(targetUrl);
+        const res = await fetchMediaFormats(probeUrl, probeReferer);
         sendResponse(res);
         return;
       }
       if (msg.type === "rustcatch.download_video") {
         const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
+        const pageTitle = msg.title || (sender.tab && sender.tab.title) || "";
         const cardVideoUrl = msg.videoPageUrl && isCanonicalVideoSitePage(msg.videoPageUrl) ? msg.videoPageUrl : null;
         let targetUrl;
         let kind;
+        let hint = "";
+        let referer = null;
         if (isCanonicalVideoSitePage(pageUrl)) {
           targetUrl = pageUrl;
           kind = "page_url";
         } else if (cardVideoUrl) {
           targetUrl = cardVideoUrl;
           kind = "page_url";
-        } else if (msg.srcUrl && !msg.srcUrl.startsWith("blob:")) {
-          targetUrl = msg.srcUrl;
-          kind = "direct_http";
         } else {
-          targetUrl = pageUrl;
-          kind = "page_url";
+          const sniffed = sender.tab ? pickBestSniffedMedia(sender.tab.id) : null;
+          if (sniffed) {
+            targetUrl = sniffed.url;
+            kind = sniffed.kind === "hls" ? "hls" : sniffed.kind === "dash" ? "dash" : "direct_http";
+            const fallbackExt = kind === "hls" || kind === "dash" ? "mp4" : sniffed.kind || "mp4";
+            hint = filenameFromTitle(pageTitle, fallbackExt) || filenameFromUrl(targetUrl, fallbackExt);
+            referer = sniffed.referer || pageUrl;
+          } else if (msg.srcUrl && !msg.srcUrl.startsWith("blob:")) {
+            targetUrl = msg.srcUrl;
+            kind = "direct_http";
+            hint = filenameFromTitle(pageTitle, "mp4") || filenameFromUrl(targetUrl, "mp4");
+            referer = pageUrl;
+          } else {
+            targetUrl = pageUrl;
+            kind = "page_url";
+            hint = filenameFromTitle(pageTitle, "mp4");
+            referer = pageUrl;
+          }
         }
-        const hint = kind === "direct_http" ? filenameFromUrl(targetUrl, "mp4") : "";
         const promptDialog = msg.promptDialog !== false;
         const qualityOpts = {
           maxHeight: msg.maxHeight || null,
@@ -679,7 +832,7 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
           audioOnly: Boolean(msg.audioOnly),
           qualityLabel: msg.qualityLabel || null
         };
-        const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog, qualityOpts);
+        const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog, qualityOpts, referer);
         sendResponse(res);
         return;
       }
@@ -705,7 +858,15 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         return;
       }
       if (msg.type === "send_candidate") {
-        const res = await sendDirectTaskToCore(msg.url, msg.filename, msg.pageUrl, msg.kind || "direct_http");
+        const res = await sendDirectTaskToCore(
+          msg.url,
+          msg.filename,
+          msg.pageUrl,
+          msg.kind || "direct_http",
+          true,
+          null,
+          msg.referer || msg.pageUrl
+        );
         sendResponse(res);
         return;
       }

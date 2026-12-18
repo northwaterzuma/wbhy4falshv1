@@ -28,10 +28,16 @@ struct MockHttpServer {
     base_url: String,
     etag: Arc<Mutex<String>>,
     bytes_served: Arc<AtomicUsize>,
+    epoch: Arc<AtomicUsize>,
     _shutdown: Arc<AtomicBool>,
 }
 
 impl MockHttpServer {
+    fn reset_bytes_served(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.bytes_served.store(0, Ordering::Release);
+    }
+
     async fn start(
         payload: Vec<u8>,
         initial_etag: &str,
@@ -44,11 +50,13 @@ impl MockHttpServer {
         let payload = Arc::new(payload);
         let etag = Arc::new(Mutex::new(initial_etag.to_string()));
         let bytes_served = Arc::new(AtomicUsize::new(0));
+        let epoch = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let srv_payload = Arc::clone(&payload);
         let srv_etag = Arc::clone(&etag);
         let srv_bytes = Arc::clone(&bytes_served);
+        let srv_epoch = Arc::clone(&epoch);
         let srv_stop = Arc::clone(&shutdown);
 
         tokio::spawn(async move {
@@ -62,6 +70,8 @@ impl MockHttpServer {
                 let p = Arc::clone(&srv_payload);
                 let et = Arc::clone(&srv_etag);
                 let sb = Arc::clone(&srv_bytes);
+                let ep = Arc::clone(&srv_epoch);
+                let conn_epoch = srv_epoch.load(Ordering::Acquire);
 
                 tokio::spawn(async move {
                     let mut buf = Vec::with_capacity(2048);
@@ -118,7 +128,9 @@ impl MockHttpServer {
                                             if sock.write_all(chunk).await.is_err() {
                                                 return;
                                             }
-                                            sb.fetch_add(chunk.len(), Ordering::Relaxed);
+                                            if ep.load(Ordering::Acquire) == conn_epoch {
+                                                sb.fetch_add(chunk.len(), Ordering::Relaxed);
+                                            }
                                         }
                                     }
                                     let _ = sock.shutdown().await;
@@ -144,7 +156,9 @@ impl MockHttpServer {
                             if sock.write_all(chunk).await.is_err() {
                                 return;
                             }
-                            sb.fetch_add(chunk.len(), Ordering::Relaxed);
+                            if ep.load(Ordering::Acquire) == conn_epoch {
+                                sb.fetch_add(chunk.len(), Ordering::Relaxed);
+                            }
                         }
                     }
                     let _ = sock.shutdown().await;
@@ -156,6 +170,7 @@ impl MockHttpServer {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
             etag,
             bytes_served,
+            epoch,
             _shutdown: shutdown,
         }
     }
@@ -267,7 +282,7 @@ async fn test_native_http_pause_and_resume_preserves_bytes_without_redownload() 
     assert!(dir.join("big.task-resume.rcstate").exists());
 
     // Reset served byte counter and resume from checkpoint
-    srv.bytes_served.store(0, Ordering::Relaxed);
+    srv.reset_bytes_served();
     let res = execute_http_download(
         cfg,
         SharedRateLimiter::new(0),

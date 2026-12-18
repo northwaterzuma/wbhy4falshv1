@@ -328,4 +328,65 @@ fn desktop_and_extension_icons_are_valid_and_complete() {
         );
         assert_eq!(manifest["action"]["default_icon"][size].as_str(), Some(rel));
     }
+    let host_perms = manifest["host_permissions"]
+        .as_array()
+        .expect("manifest must declare static host_permissions for MV3 webRequest sniffing");
+    assert!(host_perms.iter().any(|v| v.as_str() == Some("http://*/*")));
+    assert!(host_perms.iter().any(|v| v.as_str() == Some("https://*/*")));
+}
+
+#[test]
+fn hls_query_routing_and_referer_persistence_work_end_to_end() {
+    use mdm_app::runner::{DownloadEngineMode, select_download_engine};
+
+    assert_eq!(
+        select_download_engine("https://cdn.example.com/stream/playlist.m3u8?sig=1", None, DownloadEngineMode::Auto),
+        "ytdlp"
+    );
+    assert_eq!(
+        select_download_engine("https://cdn.example.com/hls?url=a.m3u8&token=xyz", None, DownloadEngineMode::Auto),
+        "ytdlp"
+    );
+    assert_eq!(
+        select_download_engine("https://cdn.example.com/dash/manifest.mpd?auth=1", None, DownloadEngineMode::Auto),
+        "ytdlp"
+    );
+
+    let dir = temp_dir("rustcatch-v062-referer");
+    let mut app = RustCatchDesktopApp::new_persistent(dir.clone(), dir.join("logs"));
+    let (r_prompt, _) = app.handle_ipc_request(&ipc_req(
+        "ui.prompt_download",
+        serde_json::json!({
+            "url": "https://cdn.example.com/hls/master.m3u8?sig=1",
+            "filename": "dasd-476.mp4",
+            "referer": "https://missav.ws/dm86/en/dasd-476"
+        }),
+    ));
+    assert!(r_prompt.ok);
+    assert_eq!(
+        app.pending_referer.as_deref(),
+        Some("https://missav.ws/dm86/en/dasd-476")
+    );
+    assert!(app.confirm_pending_download());
+    let prompt_task_id = app.last_task_id.clone().expect("task created");
+    assert_eq!(
+        app.coordinator.tasks.get(&prompt_task_id).and_then(|t| t.referer.as_deref()),
+        Some("https://missav.ws/dm86/en/dasd-476")
+    );
+
+    let (r_add, _) = app.handle_ipc_request(&ipc_req(
+        "task.add",
+        serde_json::json!({
+            "url": "https://cdn.example.com/video.mp4",
+            "filename": "clip.mp4",
+            "referer": "https://site.example/watch/99",
+            "start_now": false
+        }),
+    ));
+    assert!(r_add.ok);
+    let add_task_id = r_add.data.unwrap()["task_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        app.coordinator.tasks.get(&add_task_id).and_then(|t| t.referer.as_deref()),
+        Some("https://site.example/watch/99")
+    );
 }

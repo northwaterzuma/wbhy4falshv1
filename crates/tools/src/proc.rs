@@ -19,6 +19,51 @@ pub struct YtdlpCommandOptions<'a> {
     pub proxy_arg: Option<&'a str>,
     /// Optional Netscape `cookies.txt` file passed via `--cookies <path>`.
     pub cookies_file: Option<&'a Path>,
+    /// Optional HTTP `Referer` header passed via `--referer <url>`.
+    pub referer: Option<&'a str>,
+}
+
+fn push_ytdlp_common_options(
+    args: &mut Vec<String>,
+    options: &YtdlpCommandOptions<'_>,
+) -> Result<(), ErrorDetail> {
+    if let Some(proxy_val) = options.proxy_arg {
+        args.push("--proxy".to_string());
+        args.push(proxy_val.to_string());
+    }
+    if let Some(cookies_path) = options.cookies_file {
+        let trimmed = cookies_path.to_string_lossy().trim().to_string();
+        if trimmed.starts_with('-') {
+            return Err(ErrorDetail {
+                code: ErrorCode::InvalidRequest,
+                message: "Invalid cookies file path".to_string(),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if !trimmed.is_empty() {
+            args.push("--cookies".to_string());
+            args.push(trimmed);
+        }
+    }
+    if let Some(raw_ref) = options.referer {
+        let trimmed = raw_ref.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('-')
+                || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            {
+                return Err(ErrorDetail {
+                    code: ErrorCode::InvalidRequest,
+                    message: "Invalid or unsafe media Referer URL".to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                });
+            }
+            args.push("--referer".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Constructs a hardened `yt-dlp` argv invocation bound to a verified component set and explicit proxy/cookie options.
@@ -56,26 +101,7 @@ pub fn build_ytdlp_command_with_options(
         "--ffmpeg-location".to_string(),
         ffmpeg_dir.to_string_lossy().to_string(),
     ];
-    if let Some(proxy_val) = options.proxy_arg {
-        args.push("--proxy".to_string());
-        args.push(proxy_val.to_string());
-    }
-    if let Some(cookies_path) = options.cookies_file {
-        let raw = cookies_path.to_string_lossy();
-        let trimmed = raw.trim();
-        if trimmed.starts_with('-') {
-            return Err(ErrorDetail {
-                code: ErrorCode::InvalidRequest,
-                message: "Invalid cookies file path".to_string(),
-                retryable: false,
-                retry_after_ms: None,
-            });
-        }
-        if !trimmed.is_empty() {
-            args.push("--cookies".to_string());
-            args.push(trimmed.to_string());
-        }
-    }
+    push_ytdlp_common_options(&mut args, &options)?;
     args.extend([
         "--js-runtimes".to_string(),
         format!("deno:{}", deno_bin.to_string_lossy()),
@@ -136,25 +162,7 @@ pub fn build_ytdlp_probe_command(
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
     ];
-    if let Some(proxy_val) = options.proxy_arg {
-        args.push("--proxy".to_string());
-        args.push(proxy_val.to_string());
-    }
-    if let Some(cookies_path) = options.cookies_file {
-        let trimmed = cookies_path.to_string_lossy().trim().to_string();
-        if trimmed.starts_with('-') {
-            return Err(ErrorDetail {
-                code: ErrorCode::InvalidRequest,
-                message: "Invalid cookies file path".to_string(),
-                retryable: false,
-                retry_after_ms: None,
-            });
-        }
-        if !trimmed.is_empty() {
-            args.push("--cookies".to_string());
-            args.push(trimmed);
-        }
-    }
+    push_ytdlp_common_options(&mut args, &options)?;
     args.extend([
         "--js-runtimes".to_string(),
         format!("deno:{}", deno_bin.to_string_lossy()),
@@ -193,6 +201,7 @@ pub fn build_ytdlp_command(
         YtdlpCommandOptions {
             proxy_arg,
             cookies_file: None,
+            referer: None,
         },
         format_expr,
         output_template,

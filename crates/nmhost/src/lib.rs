@@ -191,6 +191,21 @@ impl NativeHostSession {
                     args.insert(key.to_string(), val.clone());
                 }
             }
+            let referer = p
+                .get("referer")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    p.get("source")
+                        .and_then(|s| s.get("page_url"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && *s != task.worker_source_url.trim())
+                });
+            if let Some(r) = referer {
+                args.insert("referer".to_string(), serde_json::Value::String(r.to_string()));
+            }
         }
         if prompt_dialog {
             args.insert(
@@ -495,9 +510,13 @@ impl NativeHostSession {
                 let Some(url) = req.payload["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     return BrowserBridgeResponse::error(&req.request_id, ErrorCode::InvalidRequest, "Missing url for media.formats", false, None);
                 };
+                let referer = req.payload["referer"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 match self.send_core_ipc(
                     "media.formats",
-                    serde_json::json!({ "url": url }),
+                    serde_json::json!({ "url": url, "referer": referer }),
                     false,
                     28_000,
                 ) {

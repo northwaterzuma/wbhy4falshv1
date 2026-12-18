@@ -141,6 +141,14 @@ impl RustCatchDesktopApp {
                     ));
                     continue;
                 };
+                let referer = call
+                    .request
+                    .args
+                    .get("referer")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let worker = self.worker.clone();
                 let net_mode = self.network_mode.clone();
                 let proxy = self.proxy_url.clone();
@@ -151,6 +159,7 @@ impl RustCatchDesktopApp {
                         &net_mode,
                         proxy.as_deref(),
                         cookies.as_deref(),
+                        referer.as_deref(),
                     ) {
                         Ok(res) => IpcResponse::ok(serde_json::to_value(res).unwrap_or_default()),
                         Err(err) => IpcResponse::err(10, ErrorCode::NetworkError, err),
@@ -420,6 +429,12 @@ impl RustCatchDesktopApp {
             .get("audio_only")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let referer = args
+            .get("referer")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let yt_identity = extract_youtube_identity(raw_url);
         let media_id = yt_identity.as_ref().map(|(_, id)| id.clone());
@@ -523,21 +538,22 @@ impl RustCatchDesktopApp {
             return err_response(err);
         }
         let task_id = resp.task_id.unwrap_or_default();
-        if let Some(cat) = args
-            .get("category")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
+        if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
+            rec.referer = referer;
+            if let Some(cat) = args
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 rec.category = cat.to_string();
+            } else {
+                rec.category = crate::model::infer_category_with_rules(
+                    &file_name,
+                    is_media_site && !audio_only,
+                    &self.category_rules,
+                );
             }
-        } else if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
-            rec.category = crate::model::infer_category_with_rules(
-                &file_name,
-                is_media_site && !audio_only,
-                &self.category_rules,
-            );
         }
 
         let start_now = args
@@ -583,6 +599,7 @@ impl RustCatchDesktopApp {
                         network_mode: self.network_mode.clone(),
                         proxy_url: self.proxy_url.clone(),
                         ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
+                        referer: task.referer.clone(),
                     });
                 }
             }
@@ -904,11 +921,17 @@ impl RustCatchDesktopApp {
         if raw_url.is_empty() {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
         }
+        let referer = args
+            .get("referer")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match self.worker.probe_media_formats_blocking(
             raw_url,
             &self.network_mode,
             self.proxy_url.as_deref(),
             self.ytdlp_cookies_file.as_deref(),
+            referer,
         ) {
             Ok(res) => IpcResponse::ok(serde_json::to_value(res).unwrap_or_default()),
             Err(err) => IpcResponse::err(10, ErrorCode::NetworkError, err),
@@ -1721,6 +1744,11 @@ impl RustCatchDesktopApp {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let quality_label = args.get("quality_label").and_then(|v| v.as_str());
+        let referer = args
+            .get("referer")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match self.prompt_download_dialog_with_quality(
             raw_url,
             filename_override,
@@ -1730,6 +1758,7 @@ impl RustCatchDesktopApp {
             format_id,
             audio_only,
             quality_label,
+            referer,
         ) {
             Ok(data) => IpcResponse::ok(data),
             Err(err) => err_response(err),

@@ -250,6 +250,7 @@ fn test_concurrent_worker_pool_and_cancel_do_not_deadlock() {
             network_mode: "system".to_string(),
             proxy_url: None,
             ytdlp_cookies_file: None,
+            referer: None,
         });
     }
     let _ = handle.cancel("task-3");

@@ -247,6 +247,7 @@ pub struct RustCatchDesktopApp {
     pub browser_integration_status: Option<(bool, String)>,
     pub last_clipboard_prompt_url: Option<String>,
     pub pending_prompt_source: Option<String>,
+    pub pending_referer: Option<String>,
     pub pending_quality_mode: String,
     pub pending_quality_label: String,
     pub pending_probed_formats: Vec<crate::runner::MediaFormatOption>,
@@ -369,6 +370,7 @@ impl Default for RustCatchDesktopApp {
             browser_integration_status: None,
             last_clipboard_prompt_url: None,
             pending_prompt_source: None,
+            pending_referer: None,
             pending_quality_mode: "best".to_string(),
             pending_quality_label: "最高画质 (自动最佳)".to_string(),
             pending_probed_formats: Vec::new(),
@@ -608,6 +610,7 @@ impl RustCatchDesktopApp {
             browser_integration_status: None,
             last_clipboard_prompt_url: None,
             pending_prompt_source: None,
+            pending_referer: None,
             pending_quality_mode: "best".to_string(),
             pending_quality_label: "最高画质 (自动最佳)".to_string(),
             pending_probed_formats: Vec::new(),
@@ -770,6 +773,7 @@ impl RustCatchDesktopApp {
             network_mode: self.network_mode.clone(),
             proxy_url: self.proxy_url.clone(),
             ytdlp_cookies_file: self.ytdlp_cookies_file.clone(),
+            referer: task.referer.clone(),
         });
         self.push_log(LogLevel::Info, task_id, "已提交下载任务到后台 worker");
         true
@@ -1083,6 +1087,10 @@ impl RustCatchDesktopApp {
     /// Validates the address bar and opens the UI-03 download-info dialog.
     /// No task is created before the user confirms the download info.
     pub fn prepare_add_url(&mut self, raw_url: &str) -> bool {
+        self.prepare_add_url_with_referer(raw_url, None)
+    }
+
+    pub fn prepare_add_url_with_referer(&mut self, raw_url: &str, referer: Option<&str>) -> bool {
         let trimmed = raw_url.trim();
         self.dialog_error = None;
         if trimmed.is_empty() {
@@ -1143,6 +1151,10 @@ impl RustCatchDesktopApp {
         self.add_url_input = trimmed.to_string();
         self.pending_task_id = None;
         self.pending_prompt_source = None;
+        self.pending_referer = referer
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.pending_url = trimmed.to_string();
         self.pending_category =
             infer_category_with_rules(&file_name, is_media_site, &self.category_rules);
@@ -1176,6 +1188,7 @@ impl RustCatchDesktopApp {
             self.network_mode.clone(),
             self.proxy_url.clone(),
             self.ytdlp_cookies_file.clone(),
+            self.pending_referer.clone(),
         ));
     }
 
@@ -1383,6 +1396,7 @@ impl RustCatchDesktopApp {
                 is_video_cat,
                 &self.category_rules,
             );
+            rec.referer = self.pending_referer.clone();
         }
         self.selected_task_ids = vec![task_id.clone()];
         self.last_task_id = Some(task_id.clone());
@@ -1678,6 +1692,7 @@ impl RustCatchDesktopApp {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -1692,8 +1707,9 @@ impl RustCatchDesktopApp {
         format_id: Option<&str>,
         audio_only: bool,
         quality_label: Option<&str>,
+        referer: Option<&str>,
     ) -> Result<serde_json::Value, ErrorDetail> {
-        if !self.prepare_add_url(raw_url) {
+        if !self.prepare_add_url_with_referer(raw_url, referer) {
             return Err(ErrorDetail {
                 code: mdm_ipc::ErrorCode::InvalidRequest,
                 message: self

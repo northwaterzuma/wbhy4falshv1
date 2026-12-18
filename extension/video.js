@@ -223,7 +223,8 @@
       {
         type: "rustcatch.probe_formats",
         pageUrl: location.href,
-        videoPageUrl: meta.videoPageUrl || null
+        videoPageUrl: meta.videoPageUrl || null,
+        srcUrl: (meta.srcUrl && !meta.srcUrl.startsWith("blob:")) ? meta.srcUrl : null
       },
       (res) => {
         if (chrome.runtime.lastError) {

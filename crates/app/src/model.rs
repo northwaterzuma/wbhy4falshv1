@@ -56,6 +56,8 @@ pub struct TaskRecord {
     pub created_at_utc: String,
     pub error_code: Option<String>,
     pub owned_artifact_paths: Vec<String>,
+    #[serde(default)]
+    pub referer: Option<String>,
 }
 
 impl TaskRecord {
@@ -147,6 +149,7 @@ impl TaskRecord {
             created_at_utc: chrono::Utc::now().to_rfc3339(),
             error_code: None,
             owned_artifact_paths: Vec::new(),
+            referer: None,
         }
     }
 }

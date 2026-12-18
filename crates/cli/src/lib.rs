@@ -162,6 +162,8 @@ pub enum TaskSubcmd {
         #[arg(long)]
         audio_only: bool,
         #[arg(long)]
+        referer: Option<String>,
+        #[arg(long)]
         queued: bool,
         #[arg(long)]
         idempotency_key: Option<String>,
@@ -242,7 +244,11 @@ pub enum MediaSubcmd {
     /// Inspect URL routing and suggested media metadata
     Inspect { url: String },
     /// Probe available video resolutions and audio-only streams via yt-dlp
-    Formats { url: String },
+    Formats {
+        url: String,
+        #[arg(long)]
+        referer: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -505,6 +511,8 @@ pub enum UiSubcmd {
         format_id: Option<String>,
         #[arg(long)]
         audio_only: bool,
+        #[arg(long)]
+        referer: Option<String>,
     },
     /// Close any currently open GUI dialog
     CloseDialog,
@@ -1290,6 +1298,7 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 max_height,
                 format_id,
                 audio_only,
+                referer,
                 queued,
                 idempotency_key,
                 wait,
@@ -1308,6 +1317,7 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                         "max_height": max_height,
                         "format_id": format_id,
                         "audio_only": audio_only,
+                        "referer": referer,
                         "start_now": !queued,
                         "idempotency_key": idempotency_key,
                     }),
@@ -1439,11 +1449,11 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
         },
         Commands::Media(m) => match &m.action {
             MediaSubcmd::Inspect { url } => call("media.inspect", serde_json::json!({ "url": url })),
-            MediaSubcmd::Formats { url } => ensure_service_and_send(
+            MediaSubcmd::Formats { url, referer } => ensure_service_and_send(
                 data_dir,
                 log_dir,
                 "media.formats",
-                serde_json::json!({ "url": url }),
+                serde_json::json!({ "url": url, "referer": referer }),
                 cli.timeout_ms.max(30_000),
                 cli.no_autostart,
             ),
@@ -1712,6 +1722,7 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                 max_height,
                 format_id,
                 audio_only,
+                referer,
             } => call(
                 "ui.prompt_download",
                 serde_json::json!({
@@ -1721,6 +1732,7 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
                     "max_height": max_height,
                     "format_id": format_id,
                     "audio_only": audio_only,
+                    "referer": referer,
                     "source": "cli",
                     "force_dialog": true,
                 }),

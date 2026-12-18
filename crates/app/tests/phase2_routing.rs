@@ -159,6 +159,7 @@ fn test_runner_routes_direct_http_to_native_engine_and_logs_redacted_dialogue() 
         network_mode: "system".to_string(),
         proxy_url: None,
         ytdlp_cookies_file: None,
+        referer: None,
     });
 
     let mut completed_path = None;
@@ -222,6 +223,7 @@ fn test_runner_executes_multiple_native_downloads_concurrently() {
             network_mode: "system".to_string(),
             proxy_url: None,
             ytdlp_cookies_file: None,
+            referer: None,
         });
     }
 
