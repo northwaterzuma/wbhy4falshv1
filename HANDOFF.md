@@ -426,6 +426,13 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50296878125` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155140832779`)、Ubuntu (`155140832747`)、macOS arm64 (`155140832700`) 三平台均 137 passed across 40 binaries, max_failed=0, warns=0**；`verify_v062_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、`EXTENSION_MANIFEST=OK`、`WorkingSet_MB=112.52`、`CLEAN_EXIT_CODE=0`，且在本地 `Referer` 门控 HTTP 服务器实测中不带 `--referer` 复现 `AuthRequired` (`HTTP 403`)，携带 `--referer` 成功 `Completed` 并校验 SHA-256 一致（`131,072 B`）。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V062_RELEASE.md](docs/handoff/HANDOFF_V062_RELEASE.md)。
 
+## v0.6.3 发布：微博信息流直链/详情页识别与访客门 AuthRequired 分类修复（2026-12-18）
+
+- 提交与标签：`2205809` 已发布正式版 [`v0.6.3`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.6.3)（Release Run `50299296737` `success`，`rustcatch-win64-portable.zip` 大小 **213,973,112 B** / `204.06 MB`，SHA-256 `9ce540e5059f2752df0a237b34a038ce8f7c8c65b77a4158ba3c605e6e4b730c`）。
+- 根因与改动：在 `extension/video.js` 从 `closest(...)` 移除内层 `.wbpv-video-wrap` 使之爬升到帖子卡片并补充 `<source[src]>`、微博帖子 `postPageUrl` 与 `userHint` 琥珀色提示；在 `extension/background.js` 优先当前 `<video>` 直链 `msg.srcUrl`，新增 `isFeedOrHomeLandingPage` 阻止将 `weibo.com/` 首页盲投给 `yt-dlp`；在 `crates/tools/src/ytdlp_errors.rs` 将 `passport.weibo.com/visitor` 归类为不可重试 `AuthRequired` 提示先播放或配置 cookies，在 `video.rs` 禁止重定向恢复回退到微博根路径。
+- CI 与本机解包实测：`main` Run `50299289150` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155149044842`)、Ubuntu (`155149044946`)、macOS arm64 (`155149044857`) 三平台均 138 passed across 40 binaries, max_failed=0, warns=0**；`verify_v063_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、`EXTENSION_V063_FIXES=OK`、`WorkingSet_MB=114.09`、`CLEAN_EXIT_CODE=0` 及本地 `Referer` 403/200 E2E 全过。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V063_RELEASE.md](docs/handoff/HANDOFF_V063_RELEASE.md)。
+
 
 
 
