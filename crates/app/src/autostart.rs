@@ -60,6 +60,18 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+/// Normalizes a path for Windows Explorer / shell commands (no `\\?\` prefix, backslashes only).
+pub fn normalize_windows_shell_path(path: &Path) -> String {
+    strip_windows_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('/', "\\")
+}
+
+/// Formats `/select,"<path>"` for `explorer.exe` so paths containing spaces are not misparsed into Documents.
+pub fn format_windows_explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", normalize_windows_shell_path(path))
+}
+
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")

@@ -559,20 +559,28 @@ fn resolve_output_dir(requested: Option<&str>, root: &Path) -> PathBuf {
 }
 
 fn output_template(request: &StartRequest, out_dir: &Path) -> String {
-    out_dir
-        .join(output_stem(&request.file_name_hint))
-        .to_string_lossy()
-        .to_string()
+    format!(
+        "{}.%(ext)s",
+        out_dir
+            .join(output_stem(&request.file_name_hint))
+            .to_string_lossy()
+    )
 }
 
-/// yt-dlp fragment files look like `<stem>.f399.mp4`; the merged file keeps only `<stem>.<ext>`.
+/// yt-dlp fragment files look like `<stem>.f399.mp4` or `<stem>.f251-7.webm`; merged output keeps `<stem>.<ext>`.
 fn is_fragment(name: &str, stem: &str) -> bool {
     let prefix = format!("{}.f", stem);
     let Some(rest) = name.strip_prefix(&prefix) else {
         return false;
     };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    !digits.is_empty() && rest[digits.len()..].starts_with('.')
+    if !rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let id_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .count();
+    id_len > 0 && rest[id_len..].starts_with('.')
 }
 
 fn read_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
@@ -644,6 +652,12 @@ fn finalize_output(
             "mp4" | "webm" | "mkv" | "mov" | "m4a" | "mp3" | "flac" | "opus"
         ) {
             candidates.push(entry.path());
+        }
+    }
+    if candidates.is_empty() {
+        let exact = out_dir.join(stem);
+        if exact.is_file() && std::fs::metadata(&exact).is_ok_and(|m| m.len() > 0) {
+            candidates.push(exact);
         }
     }
     let final_path = candidates
@@ -1484,7 +1498,7 @@ mod tests {
         };
         assert_eq!(
             output_template(&request, &resolved),
-            root.join("Downloads").join("youtube_x").to_string_lossy()
+            format!("{}.%(ext)s", root.join("Downloads").join("youtube_x").to_string_lossy())
         );
     }
 
@@ -1492,6 +1506,8 @@ mod tests {
     fn fragment_files_are_detected_but_merged_output_is_kept() {
         assert!(is_fragment("youtube_x.f399.mp4", "youtube_x"));
         assert!(is_fragment("youtube_x.f251.webm", "youtube_x"));
+        assert!(is_fragment("youtube_x.f251-7.webm", "youtube_x"));
+        assert!(is_fragment("youtube_x.f251-drc.webm", "youtube_x"));
         assert!(!is_fragment("youtube_x.webm", "youtube_x"));
         assert!(!is_fragment("youtube_x.mp4", "youtube_x"));
         assert!(!is_fragment("other.f399.mp4", "youtube_x"));
@@ -1507,6 +1523,7 @@ mod tests {
         let stem = "youtube_x";
         std::fs::write(root.join(format!("{}.f399.mp4", stem)), b"video").unwrap();
         std::fs::write(root.join(format!("{}.f251.webm", stem)), b"audio").unwrap();
+        std::fs::write(root.join(format!("{}.f251-7.webm", stem)), b"audio2").unwrap();
         std::fs::write(root.join(format!("{}.webm", stem)), b"merged").unwrap();
         std::fs::write(root.join("unrelated.txt"), b"keep").unwrap();
 
@@ -1517,10 +1534,11 @@ mod tests {
         )
         .expect("finalize must find merged output");
         assert!(summary.contains("音轨: 无"), "summary={}", summary);
-        assert!(summary.contains("已清理 2 个中间文件"), "summary={}", summary);
+        assert!(summary.contains("已清理 3 个中间文件"), "summary={}", summary);
         assert_eq!(final_path, root.join("youtube_x.webm"));
         assert!(!root.join(format!("{}.f399.mp4", stem)).exists());
         assert!(!root.join(format!("{}.f251.webm", stem)).exists());
+        assert!(!root.join(format!("{}.f251-7.webm", stem)).exists());
         assert!(root.join(format!("{}.webm", stem)).exists());
         assert!(root.join("unrelated.txt").exists());
 

@@ -2102,17 +2102,19 @@ impl RustCatchDesktopApp {
     ) -> std::io::Result<std::process::Child> {
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
             if reveal && is_file {
                 std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", path.display()))
+                    .raw_arg(crate::autostart::format_windows_explorer_select_arg(path))
                     .spawn()
-            } else if reveal {
-                std::process::Command::new("explorer").arg(path).spawn()
+            } else if reveal || !is_file {
+                std::process::Command::new("explorer")
+                    .arg(crate::autostart::normalize_windows_shell_path(path))
+                    .spawn()
             } else {
-                use std::os::windows::process::CommandExt;
                 std::process::Command::new("cmd")
                     .args(["/C", "start", ""])
-                    .arg(path)
+                    .arg(crate::autostart::normalize_windows_shell_path(path))
                     .creation_flags(0x0800_0000)
                     .spawn()
             }

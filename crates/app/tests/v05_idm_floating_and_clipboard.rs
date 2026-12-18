@@ -214,3 +214,17 @@ fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
         Path::new("/Users/test/bridge.json")
     );
 }
+
+#[test]
+fn windows_explorer_select_arg_handles_spaces_verbatim_and_slashes() {
+    use mdm_app::autostart::format_windows_explorer_select_arg;
+    use std::path::Path;
+
+    let arg = format_windows_explorer_select_arg(Path::new(
+        r"\\?\C:\dowload test/Downloads/youtube_8Gz7ZraVEqI.webm",
+    ));
+    assert_eq!(
+        arg,
+        r#"/select,"C:\dowload test\Downloads\youtube_8Gz7ZraVEqI.webm""#
+    );
+}

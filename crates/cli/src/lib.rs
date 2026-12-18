@@ -1200,14 +1200,22 @@ fn wait_for_task(
 fn open_or_reveal_artifact(path: &Path, reveal: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         if reveal {
-            Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn()?;
+            if path.is_dir() {
+                Command::new("explorer")
+                    .arg(mdm_app::autostart::normalize_windows_shell_path(path))
+                    .spawn()?;
+            } else {
+                Command::new("explorer")
+                    .raw_arg(mdm_app::autostart::format_windows_explorer_select_arg(path))
+                    .spawn()?;
+            }
         } else {
             Command::new("cmd")
                 .args(["/C", "start", ""])
-                .arg(path)
+                .arg(mdm_app::autostart::normalize_windows_shell_path(path))
+                .creation_flags(0x0800_0000)
                 .spawn()?;
         }
         return Ok(());
