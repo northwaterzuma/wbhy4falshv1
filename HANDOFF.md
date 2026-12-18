@@ -433,6 +433,13 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50299289150` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155149044842`)、Ubuntu (`155149044946`)、macOS arm64 (`155149044857`) 三平台均 138 passed across 40 binaries, max_failed=0, warns=0**；`verify_v063_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、`EXTENSION_V063_FIXES=OK`、`WorkingSet_MB=114.09`、`CLEAN_EXIT_CODE=0` 及本地 `Referer` 403/200 E2E 全过。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V063_RELEASE.md](docs/handoff/HANDOFF_V063_RELEASE.md)。
 
+## v0.6.4 发布：永久锁定扩展 ID + 启动自动注册桥接、`设置(S)` 菜单与微博悬浮条适配（2026-12-18）
+
+- 提交与标签：`c53b304` 已发布正式版 [`v0.6.4`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.6.4)（Release Run `50302230792` `success`，`rustcatch-win64-portable.zip` 大小 **213,972,919 B** / `204.06 MB`，SHA-256 `1b04bae6a20714284461512c291cc295ce69e8eccd4fd0cf206bf704b61c6b04`）。
+- 根因与改动：在 `extension/manifest.json` 嵌入 RSA-2048 公钥 `"key"` 将 32 位扩展 ID 永久锁定为 `dhijcoaeibjnahlopghmegilfdcebbef`；全链路在 `autostart.rs`、`nmhost`、`cli`、`ui.rs`、`main.rs` 接入该固定 ID 与启动自动写入清单及 `HKCU` 注册表（无需手动复制粘贴 ID）；在 `app.rs` 顶栏新增 **`设置(S)`** 菜单并在 `Options` 整合“默认保存目录 + 打开目录”与“浏览器集成状态 + 重新自动注册 + 向导入口”；在 `extension/video.js` 扩展微博视频容器选择器（`.wbpv-poster`、`[class*="VideoBox"]`/`[class*="FeedVideo"]` 等）、降低尺寸下限至 `120x90`、增加悬停追踪与微博顶部 `64px` 导航栏避让。
+- CI 与本机解包实测：`main` Run `50302216753` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155158896014`)、Ubuntu (`155158895684`)、macOS arm64 (`155158895652`) 三平台均 140 passed across 40 binaries, max_failed=0, warns=0**；`verify_v064_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、从包内 `manifest.json` `"key"` 推导 ID 与默认 CLI 均精确等于 `dhijcoaeibjnahlopghmegilfdcebbef`、`WorkingSet_MB=115.78`、`CLEAN_EXIT_CODE=0`、`Referer` 403/200 E2E 全过。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V064_RELEASE.md](docs/handoff/HANDOFF_V064_RELEASE.md)。
+
 
 
 
