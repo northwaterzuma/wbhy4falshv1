@@ -97,6 +97,9 @@ impl eframe::App for RustCatchDesktopApp {
                     if ui.button("站点抓取 (Site Grabber)...").clicked() {
                         action = Some(AppAction::OpenGrabber);
                     }
+                    if ui.button("浏览器集成...").clicked() {
+                        action = Some(AppAction::OpenBrowserIntegration);
+                    }
                     ui.separator();
                     if ui.button("开始队列").clicked() {
                         action = Some(AppAction::StartQueue);
@@ -239,6 +242,9 @@ impl eframe::App for RustCatchDesktopApp {
                     .clicked()
                 {
                     action = Some(AppAction::OpenOptions);
+                }
+                if ui.button("浏览器集成").clicked() {
+                    action = Some(AppAction::OpenBrowserIntegration);
                 }
                 if ui
                     .add_enabled(states.can_open_scheduler, egui::Button::new("计划任务"))
@@ -528,6 +534,18 @@ impl RustCatchDesktopApp {
                         }
                         ui.label("地址");
                         ui.label(&pending_url);
+                        if let Some(src) = self.pending_prompt_source.as_deref() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(20, 100, 190),
+                                format!(
+                                    "已从{}自动捕获，按 Enter 或点击“确定”立即开始下载",
+                                    src
+                                ),
+                            );
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
                         ui.separator();
                         ui.label("当前状态");
                         for line in &detail_lines {
@@ -598,6 +616,8 @@ impl RustCatchDesktopApp {
                 let mut close_to_tray = self.options_close_to_tray;
                 let mut use_system_cjk = self.options_use_system_cjk_font;
                 let mut launch_at_startup = self.options_launch_at_startup;
+                let mut clipboard_monitor = self.options_clipboard_monitor_enabled;
+                let mut browser_auto_start = self.options_browser_auto_start_without_dialog;
                 let mut notify_desktop = self.options_notify_desktop;
                 let mut open_folder_on_complete = self.options_open_folder_on_complete;
                 let mut shutdown_on_complete = self.options_shutdown_on_queue_complete;
@@ -681,6 +701,14 @@ impl RustCatchDesktopApp {
                             &mut use_system_cjk,
                             "启用系统完整中文字体回退（支持生僻汉字，开启后多占约 57 MB 内存）",
                         );
+                        ui.checkbox(
+                            &mut clipboard_monitor,
+                            "剪贴板链接监听（复制直链或 YouTube/B站视频地址时自动弹出下载框）",
+                        );
+                        ui.checkbox(
+                            &mut browser_auto_start,
+                            "浏览器点击浮动条/拦截下载时静默直接开始（不弹出确认框）",
+                        );
                         ui.horizontal(|ui| {
                             ui.label("媒体 Cookies 文件 (cookies.txt，可选)");
                             ui.add(
@@ -747,6 +775,8 @@ impl RustCatchDesktopApp {
                 self.options_close_to_tray = close_to_tray;
                 self.options_launch_at_startup = launch_at_startup;
                 self.options_use_system_cjk_font = use_system_cjk;
+                self.options_clipboard_monitor_enabled = clipboard_monitor;
+                self.options_browser_auto_start_without_dialog = browser_auto_start;
                 self.options_notify_desktop = notify_desktop;
                 self.options_open_folder_on_complete = open_folder_on_complete;
                 self.options_shutdown_on_queue_complete = shutdown_on_complete;
@@ -777,6 +807,7 @@ impl RustCatchDesktopApp {
                     let proxy = Some(self.options_proxy_input.clone());
                     self.apply_category_rules_draft();
                     self.apply_completion_action_draft();
+                    self.set_clipboard_and_browser_options(clipboard_monitor, browser_auto_start);
                     self.set_ytdlp_cookies_file(Some(self.options_ytdlp_cookies_file.clone()));
                     self.apply_options(
                         dir,
@@ -1156,6 +1187,92 @@ impl RustCatchDesktopApp {
                 }
                 if let Some(name) = extract_entry {
                     self.trigger_zip_extract(name);
+                }
+                if close {
+                    keep_open = false;
+                }
+            }
+            UiDialog::BrowserIntegration => {
+                let mut ext_id = self.browser_extension_id.clone();
+                let is_registered = self.is_browser_bridge_registered();
+                let ext_dir = self.extension_dir_path();
+                let status = self.browser_integration_status.clone();
+                let mut open_dir = false;
+                let mut do_install = false;
+                let mut do_uninstall = false;
+                let mut close = false;
+
+                egui::Window::new("浏览器集成 (Chrome / Edge 浮动下载条)")
+                    .open(&mut keep_open)
+                    .resizable(false)
+                    .default_width(580.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("桥接状态:");
+                            if is_registered {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(35, 130, 55),
+                                    "已注册 Chrome / Edge Native Host (com.rustcatch.bridge)",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(190, 90, 20),
+                                    "未注册（完成下面 3 步即可实现视频浮动条与点击自动弹框）",
+                                );
+                            }
+                        });
+                        ui.separator();
+                        ui.label("第 1 步：打开 Chrome / Edge 扩展管理页 (chrome://extensions 或 edge://extensions)，打开“开发者模式”，点击“加载已解压的扩展程序”，选择下方目录：");
+                        ui.horizontal(|ui| {
+                            ui.label(ext_dir.display().to_string());
+                            if ui.button("打开 extension/ 目录").clicked() {
+                                open_dir = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label("第 2 步：从浏览器扩展卡片复制 32 位“ID”粘贴到下方：");
+                        ui.horizontal(|ui| {
+                            ui.label("扩展 ID");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut ext_id)
+                                    .hint_text("例如 abcdefghijklmnopqrstuvwxyzabcdef")
+                                    .desired_width(360.0),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label("第 3 步：点击下方按钮自动写入清单与注册表（首次或重装后执行一次即可）：");
+                        ui.horizontal(|ui| {
+                            if ui.button("一键注册 Chrome & Edge 桥接").clicked() {
+                                do_install = true;
+                            }
+                            if ui.button("卸载桥接").clicked() {
+                                do_uninstall = true;
+                            }
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                        if let Some((ok, msg)) = &status {
+                            ui.separator();
+                            let color = if *ok {
+                                egui::Color32::from_rgb(35, 130, 55)
+                            } else {
+                                egui::Color32::from_rgb(190, 40, 40)
+                            };
+                            ui.colored_label(color, msg);
+                        }
+                    });
+
+                self.browser_extension_id = ext_id;
+                if open_dir {
+                    self.open_extension_folder();
+                }
+                if do_install {
+                    let id = self.browser_extension_id.clone();
+                    self.install_browser_bridge_from_ui(&id);
+                }
+                if do_uninstall {
+                    self.uninstall_browser_bridge_from_ui();
                 }
                 if close {
                     keep_open = false;

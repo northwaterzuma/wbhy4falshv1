@@ -272,6 +272,7 @@ impl RustCatchDesktopApp {
                 )
             }
             "ui.open_dialog" => (self.ipc_ui_open_dialog(args), false),
+            "ui.prompt_download" => (self.ipc_ui_prompt_download(args), false),
             "ui.close_dialog" => {
                 self.apply_action(AppAction::CloseDialog);
                 (IpcResponse::ok(serde_json::json!({ "open_dialog": null })), false)
@@ -894,6 +895,8 @@ impl RustCatchDesktopApp {
             "global_rate_limit_bps": self.worker.global_rate_limit(),
             "use_system_cjk_font": self.use_system_cjk_font,
             "launch_at_startup": self.launch_at_startup,
+            "clipboard_monitor_enabled": self.clipboard_monitor_enabled,
+            "browser_auto_start_without_dialog": self.browser_auto_start_without_dialog,
             "category_rules": self.category_rules,
         });
         if let Some(key) = args.get("key").and_then(|v| v.as_str()) {
@@ -993,6 +996,24 @@ impl RustCatchDesktopApp {
                     if let Err(err) = crate::autostart::apply_os_autostart(b) {
                         return IpcResponse::err(10, ErrorCode::InternalError, err);
                     }
+                }
+                Err(_) => {
+                    return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
+            },
+            "clipboard_monitor_enabled" => match raw_val.parse::<bool>() {
+                Ok(b) => {
+                    self.clipboard_monitor_enabled = b;
+                    self.options_clipboard_monitor_enabled = b;
+                }
+                Err(_) => {
+                    return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
+                }
+            },
+            "browser_auto_start_without_dialog" => match raw_val.parse::<bool>() {
+                Ok(b) => {
+                    self.browser_auto_start_without_dialog = b;
+                    self.options_browser_auto_start_without_dialog = b;
                 }
                 Err(_) => {
                     return IpcResponse::err(2, ErrorCode::InvalidRequest, "Expected true|false")
@@ -1548,6 +1569,7 @@ impl RustCatchDesktopApp {
             "scheduler" => AppAction::OpenScheduler,
             "grabber" => AppAction::OpenGrabber,
             "zip" => AppAction::OpenZipPreview,
+            "browser" => AppAction::OpenBrowserIntegration,
             "log" => AppAction::OpenTaskLog,
             "about" => AppAction::OpenAbout,
             _ => {
@@ -1555,7 +1577,7 @@ impl RustCatchDesktopApp {
                     2,
                     ErrorCode::InvalidRequest,
                     format!(
-                        "Unknown dialog '{}'; expected add|info|options|scheduler|grabber|zip|log|about",
+                        "Unknown dialog '{}'; expected add|info|options|scheduler|grabber|zip|browser|log|about",
                         name
                     ),
                 );
@@ -1565,6 +1587,34 @@ impl RustCatchDesktopApp {
         IpcResponse::ok(serde_json::json!({
             "open_dialog": self.open_dialog.map(|d| format!("{:?}", d))
         }))
+    }
+
+    fn ipc_ui_prompt_download(&mut self, args: &serde_json::Value) -> IpcResponse {
+        let force_dialog = args
+            .get("force_dialog")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if self.browser_auto_start_without_dialog && !force_dialog {
+            return self.ipc_task_add(args);
+        }
+        let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
+            return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
+        };
+        let filename_override = args.get("filename").and_then(|v| v.as_str());
+        let out_dir_override = args.get("out_dir").and_then(|v| v.as_str());
+        let source_label = args
+            .get("source")
+            .and_then(|v| v.as_str())
+            .or(Some("外部调起"));
+        match self.prompt_download_dialog(
+            raw_url,
+            filename_override,
+            out_dir_override,
+            source_label,
+        ) {
+            Ok(data) => IpcResponse::ok(data),
+            Err(err) => err_response(err),
+        }
     }
 
     fn ipc_logs_list(&self, args: &serde_json::Value) -> IpcResponse {

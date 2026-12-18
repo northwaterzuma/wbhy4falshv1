@@ -20,6 +20,10 @@ fn default_network_mode() -> String {
     "system".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub schema_version: u32,
@@ -55,6 +59,12 @@ pub struct PersistedState {
     pub sync_subscriptions: BTreeMap<String, crate::sync::SyncSubscription>,
     #[serde(default)]
     pub grabber_history: Vec<mdm_engine::GrabberRunSummary>,
+    #[serde(default = "default_true")]
+    pub clipboard_monitor_enabled: bool,
+    #[serde(default)]
+    pub browser_auto_start_without_dialog: bool,
+    #[serde(default)]
+    pub browser_extension_id: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -81,6 +91,9 @@ impl Default for PersistedState {
             completion_action: crate::scheduler::CompletionActionConfig::default(),
             sync_subscriptions: BTreeMap::new(),
             grabber_history: Vec::new(),
+            clipboard_monitor_enabled: true,
+            browser_auto_start_without_dialog: false,
+            browser_extension_id: None,
         }
     }
 }

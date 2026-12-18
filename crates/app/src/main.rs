@@ -1,4 +1,5 @@
 use mdm_app::RustCatchDesktopApp;
+use mdm_app::clipboard::{ClipboardWatcher, extract_downloadable_clipboard_url};
 use mdm_app::theme::format_speed;
 use mdm_app::tray::{
     TrayEvent, find_current_thread_window_by_title, native_hide_window, native_post_close_window,
@@ -76,13 +77,28 @@ fn spawn_background_reactor(
     thread::Builder::new()
         .name("rustcatch-reactor".to_string())
         .spawn(move || {
-            while reactor_rx.recv().is_ok() {
+            let mut clipboard = ClipboardWatcher::new();
+            loop {
+                match reactor_rx.recv_timeout(std::time::Duration::from_millis(400)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
                 while reactor_rx.try_recv().is_ok() {}
 
                 let (should_quit, should_show, should_hide) = {
                     let mut app = shared.lock().unwrap();
                     app.drain_worker_events();
                     let ipc_stop = app.drain_ipc_requests();
+
+                    if app.clipboard_monitor_enabled
+                        && let Some(raw_clip) = clipboard.poll_new_text()
+                        && let Some(dl_url) =
+                            extract_downloadable_clipboard_url(&raw_clip, &app.category_rules)
+                        && app.last_clipboard_prompt_url.as_deref() != Some(dl_url.as_str())
+                    {
+                        app.last_clipboard_prompt_url = Some(dl_url.clone());
+                        let _ = app.prompt_download_dialog(&dl_url, None, None, Some("剪贴板"));
+                    }
 
                     for ev in app.drain_tray_events() {
                         match ev {

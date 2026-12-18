@@ -482,8 +482,16 @@ pub enum UiSubcmd {
     Status,
     /// Switch active category filter in GUI
     SelectCategory { category: String },
-    /// Open a GUI dialog (add|info|options|scheduler|zip|log|about)
+    /// Open a GUI dialog (add|info|options|scheduler|grabber|zip|browser|log|about)
     OpenDialog { dialog: String },
+    /// Bring RustCatch to front and pop up the Download Info confirmation dialog for a URL
+    PromptDownload {
+        url: String,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
     /// Close any currently open GUI dialog
     CloseDialog,
     /// Show and restore the GUI main window from tray
@@ -1656,6 +1664,20 @@ fn dispatch_command(cli: &Cli, data_dir: &Path, log_dir: &Path) -> (i32, serde_j
             UiSubcmd::OpenDialog { dialog } => {
                 call("ui.open_dialog", serde_json::json!({ "dialog": dialog }))
             }
+            UiSubcmd::PromptDownload {
+                url,
+                filename,
+                out_dir,
+            } => call(
+                "ui.prompt_download",
+                serde_json::json!({
+                    "url": url,
+                    "filename": filename,
+                    "out_dir": out_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "source": "cli",
+                    "force_dialog": true,
+                }),
+            ),
             UiSubcmd::CloseDialog => call("ui.close_dialog", serde_json::json!({})),
             UiSubcmd::Show => call("ui.show", serde_json::json!({})),
             UiSubcmd::Hide => call("ui.hide", serde_json::json!({})),

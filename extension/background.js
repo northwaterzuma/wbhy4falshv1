@@ -6,7 +6,10 @@
 
 const NATIVE_HOST_NAME = "com.rustcatch.bridge";
 const MAX_FRAME_BYTES = 262144;
-const KNOWN_REPLAYABLE_EXTENSIONS = [".zip", ".7z", ".rar", ".tar.gz", ".iso", ".exe", ".msi", ".dmg", ".pdf", ".mp4", ".mkv"];
+const KNOWN_REPLAYABLE_EXTENSIONS = [
+  ".zip", ".7z", ".rar", ".tar.gz", ".tar.xz", ".iso", ".exe", ".msi", ".dmg",
+  ".apk", ".deb", ".rpm", ".pdf", ".mp4", ".mkv", ".webm", ".mp3", ".flac"
+];
 const MAX_CANDIDATES_PER_TAB = 100;
 
 const tabNavEpoch = new Map(); // tabId -> nav_epoch integer
@@ -50,6 +53,30 @@ async function computeHelloProofHex(secretHex, protocolVersion, challengeId, non
   const msg = `rustcatch-hello-v${protocolVersion}:${challengeId}:${nonce}:${callerOrigin}:${instanceId}`;
   const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(msg));
   return bytesToHex(new Uint8Array(sig));
+}
+
+function isCanonicalVideoSitePage(rawUrl) {
+  if (!rawUrl || (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://"))) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const p = parsed.pathname.toLowerCase();
+    if (host === "youtu.be" && p.length > 1) return true;
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      if ((p === "/watch" && parsed.searchParams.has("v")) || p.startsWith("/shorts/")) {
+        return true;
+      }
+    }
+    if ((host === "bilibili.com" || host.endsWith(".bilibili.com")) && p.startsWith("/video/")) {
+      return true;
+    }
+    if (host === "b23.tv" || host.endsWith(".vimeo.com") || host === "vimeo.com") {
+      return true;
+    }
+  } catch (_) {}
+  return false;
 }
 
 function isMediaResourceUrl(url, headers) {
@@ -274,7 +301,7 @@ class NativeBridgeClient {
 
 const nativeClient = new NativeBridgeClient();
 
-async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_http") {
+async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_http", promptDialog = true) {
   const rid = nativeClient.nextId("task");
   const ok = await nativeClient.ensureConnected();
   if (!ok) {
@@ -304,18 +331,26 @@ async function sendDirectTaskToCore(url, fileNameHint, pageUrl, kind = "direct_h
       },
       context_ref: null,
       network_profile_id: "system-default",
-      media_intent: null
+      media_intent: null,
+      prompt_dialog: Boolean(promptDialog)
     }
   });
+  const okStatus =
+    resp &&
+    (resp.status === "ok" ||
+      resp.status === "accepted" ||
+      resp.status === "queued" ||
+      resp.status === "committed");
+  const forwarded = resp && resp.data && resp.data.forwarded_to_core === true;
+  const prompted = Boolean(resp && resp.data && resp.data.prompted_dialog);
   return {
-    ok:
-      resp &&
-      (resp.status === "ok" ||
-        resp.status === "accepted" ||
-        resp.status === "queued" ||
-        resp.status === "committed"),
+    ok: Boolean(okStatus && (!resp.data || resp.data.forwarded_to_core !== false)),
+    prompted,
+    forwarded,
     response: resp,
-    error: resp && resp.error ? resp.error.message : null
+    error:
+      (resp && resp.data && resp.data.forward_error) ||
+      (resp && resp.error ? resp.error.message : null)
   };
 }
 
@@ -424,7 +459,8 @@ export async function executeTwoPhaseHandoff(bridgeClient, installationId, profi
       expected_revision: prepResp.revision,
       handoff_token: prepResp.handoff_token,
       browser_download_id: downloadItem.id,
-      browser_cancel_confirmed: true
+      browser_cancel_confirmed: true,
+      prompt_dialog: true
     }
   });
 
@@ -551,9 +587,15 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
       }
       if (msg.type === "rustcatch.download_video") {
         const pageUrl = (sender.tab && sender.tab.url) || msg.pageUrl;
-        const targetUrl = msg.srcUrl || pageUrl;
-        const kind = msg.srcUrl && !msg.srcUrl.startsWith("blob:") ? "direct_http" : "page_url";
-        const res = await sendDirectTaskToCore(targetUrl, "", pageUrl, kind);
+        const isVideoSite = isCanonicalVideoSitePage(pageUrl);
+        const targetUrl = isVideoSite ? pageUrl : (msg.srcUrl || pageUrl);
+        const kind =
+          isVideoSite || !targetUrl || targetUrl.startsWith("blob:")
+            ? "page_url"
+            : "direct_http";
+        const hint = kind === "direct_http" ? filenameFromUrl(targetUrl, "mp4") : "";
+        const promptDialog = msg.promptDialog !== false;
+        const res = await sendDirectTaskToCore(targetUrl, hint, pageUrl, kind, promptDialog);
         sendResponse(res);
         return;
       }

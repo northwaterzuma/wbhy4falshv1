@@ -318,6 +318,31 @@ fn nmhost_forwards_committed_handoff_and_task_add_to_real_core_ipc() {
     );
     assert_eq!(direct_add.data.as_ref().unwrap()["forwarded_to_core"], true);
 
+    // Also verify prompt_dialog: true opens the Desktop DownloadInfo dialog via ui.prompt_download
+    let prompt_add = send_frame(
+        &mut session,
+        "task.add",
+        "add-3",
+        "idem-bridge-3",
+        json!({
+            "source": {
+                "kind": "page_url",
+                "url": "https://www.youtube.com/shorts/zEYbS2DuGQ4?feature=share",
+                "page_url": "https://www.youtube.com/shorts/zEYbS2DuGQ4?feature=share",
+                "platform_media_id": null
+            },
+            "output": {
+                "directory_policy": "category_default",
+                "file_name_hint": "download.bin"
+            },
+            "prompt_dialog": true
+        }),
+    );
+    assert_eq!(prompt_add.data.as_ref().unwrap()["forwarded_to_core"], true);
+    assert_eq!(prompt_add.data.as_ref().unwrap()["prompted_dialog"], true);
+    let ui_st = ControlIpcClient::send_request(&data_dir, "ui.status", json!({}), 2000).unwrap();
+    assert_eq!(ui_st.data.as_ref().unwrap()["open_dialog"], "DownloadInfo");
+
     let stop = ControlIpcClient::send_request(&data_dir, "daemon.stop", json!({}), 2000).unwrap();
     assert!(stop.ok);
     daemon_thread.join().unwrap();

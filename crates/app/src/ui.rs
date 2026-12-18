@@ -55,6 +55,7 @@ pub enum UiDialog {
     QueueScheduler,
     SiteGrabber,
     ZipPreview,
+    BrowserIntegration,
     TaskLog,
     About,
 }
@@ -76,6 +77,7 @@ pub enum AppAction {
     OpenScheduler,
     OpenGrabber,
     OpenZipPreview,
+    OpenBrowserIntegration,
     OpenTaskLog,
     ClearLog,
     OpenAbout,
@@ -237,6 +239,14 @@ pub struct RustCatchDesktopApp {
     pub sync_in_flight: bool,
     pub sync_status: Option<(bool, String)>,
     pub sync_rx: Option<Receiver<Result<PeriodicSyncOutcome, ErrorDetail>>>,
+    pub clipboard_monitor_enabled: bool,
+    pub options_clipboard_monitor_enabled: bool,
+    pub browser_auto_start_without_dialog: bool,
+    pub options_browser_auto_start_without_dialog: bool,
+    pub browser_extension_id: String,
+    pub browser_integration_status: Option<(bool, String)>,
+    pub last_clipboard_prompt_url: Option<String>,
+    pub pending_prompt_source: Option<String>,
 }
 
 impl Default for RustCatchDesktopApp {
@@ -344,6 +354,14 @@ impl Default for RustCatchDesktopApp {
             sync_in_flight: false,
             sync_status: None,
             sync_rx: None,
+            clipboard_monitor_enabled: true,
+            options_clipboard_monitor_enabled: true,
+            browser_auto_start_without_dialog: false,
+            options_browser_auto_start_without_dialog: false,
+            browser_extension_id: String::new(),
+            browser_integration_status: None,
+            last_clipboard_prompt_url: None,
+            pending_prompt_source: None,
         }
     }
 }
@@ -543,6 +561,14 @@ impl RustCatchDesktopApp {
             sync_in_flight: false,
             sync_status: None,
             sync_rx: None,
+            clipboard_monitor_enabled: true,
+            options_clipboard_monitor_enabled: true,
+            browser_auto_start_without_dialog: false,
+            options_browser_auto_start_without_dialog: false,
+            browser_extension_id: String::new(),
+            browser_integration_status: None,
+            last_clipboard_prompt_url: None,
+            pending_prompt_source: None,
         };
 
         match state_store.load() {
@@ -570,6 +596,9 @@ impl RustCatchDesktopApp {
                     app.completion_action.shutdown_countdown_seconds.max(30);
                 app.sync_subscriptions = persisted.sync_subscriptions.clone();
                 app.grabber_history = persisted.grabber_history.clone();
+                app.clipboard_monitor_enabled = persisted.clipboard_monitor_enabled;
+                app.browser_auto_start_without_dialog = persisted.browser_auto_start_without_dialog;
+                app.browser_extension_id = persisted.browser_extension_id.clone().unwrap_or_default();
                 app.worker
                     .set_global_rate_limit(persisted.global_rate_limit_bps);
                 app.sync_options_draft();
@@ -627,6 +656,13 @@ impl RustCatchDesktopApp {
             completion_action: self.completion_action.clone(),
             sync_subscriptions: self.sync_subscriptions.clone(),
             grabber_history: self.grabber_history.clone(),
+            clipboard_monitor_enabled: self.clipboard_monitor_enabled,
+            browser_auto_start_without_dialog: self.browser_auto_start_without_dialog,
+            browser_extension_id: if self.browser_extension_id.trim().is_empty() {
+                None
+            } else {
+                Some(self.browser_extension_id.trim().to_string())
+            },
         };
         if let Err(err) = store.save(&state) {
             let msg = format!("状态持久化失败: {:?}: {}", err.code, err.message);
@@ -1044,6 +1080,7 @@ impl RustCatchDesktopApp {
 
         self.add_url_input = trimmed.to_string();
         self.pending_task_id = None;
+        self.pending_prompt_source = None;
         self.pending_url = trimmed.to_string();
         self.pending_category =
             infer_category_with_rules(&file_name, identity.is_some(), &self.category_rules);
@@ -1414,6 +1451,219 @@ impl RustCatchDesktopApp {
         self.options_shutdown_on_queue_complete = self.completion_action.shutdown_on_queue_complete;
         self.options_shutdown_countdown_secs =
             self.completion_action.shutdown_countdown_seconds.max(30).to_string();
+        self.options_clipboard_monitor_enabled = self.clipboard_monitor_enabled;
+        self.options_browser_auto_start_without_dialog = self.browser_auto_start_without_dialog;
+    }
+
+    pub fn set_clipboard_and_browser_options(
+        &mut self,
+        clipboard_monitor: bool,
+        browser_auto_start: bool,
+    ) {
+        self.clipboard_monitor_enabled = clipboard_monitor;
+        self.options_clipboard_monitor_enabled = clipboard_monitor;
+        self.browser_auto_start_without_dialog = browser_auto_start;
+        self.options_browser_auto_start_without_dialog = browser_auto_start;
+        self.persist_state();
+    }
+
+    /// Brings the desktop window forward and pops up the DownloadInfo dialog pre-filled with `raw_url`.
+    pub fn prompt_download_dialog(
+        &mut self,
+        raw_url: &str,
+        filename_override: Option<&str>,
+        out_dir_override: Option<&str>,
+        source_label: Option<&str>,
+    ) -> Result<serde_json::Value, ErrorDetail> {
+        if !self.prepare_add_url(raw_url) {
+            return Err(ErrorDetail {
+                code: mdm_ipc::ErrorCode::InvalidRequest,
+                message: self
+                    .dialog_error
+                    .clone()
+                    .unwrap_or_else(|| "Invalid URL".to_string()),
+                retryable: false,
+                retry_after_ms: None,
+            });
+        }
+        if let Some(name) = filename_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "download.bin")
+        {
+            sanitize_file_name(name)?;
+            self.pending_file_name = name.to_string();
+            self.pending_category = infer_category_with_rules(
+                name,
+                self.pending_media_id.is_some(),
+                &self.category_rules,
+            );
+        }
+        if let Some(dir) = out_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.pending_directory = dir.to_string();
+        }
+        self.pending_prompt_source = source_label.map(str::to_string);
+        self.pending_show_window = true;
+        self.pending_hide_window = false;
+        self.hidden_to_tray = false;
+        self.status_message = format!(
+            "已从{}捕获下载请求，请确认信息",
+            self.pending_prompt_source.as_deref().unwrap_or("外部")
+        );
+        Ok(serde_json::json!({
+            "prompted": true,
+            "open_dialog": "DownloadInfo",
+            "url_redacted": LogRedactor::redact_url(&self.pending_url),
+            "filename": self.pending_file_name,
+            "category": self.pending_category,
+            "hidden_to_tray": false,
+        }))
+    }
+
+    pub fn is_browser_bridge_registered(&self) -> bool {
+        if cfg!(windows) {
+            matches!(
+                crate::autostart::query_native_host_registry_at(crate::autostart::CHROME_NMH_SUBKEY),
+                Ok(Some(_))
+            ) || matches!(
+                crate::autostart::query_native_host_registry_at(crate::autostart::EDGE_NMH_SUBKEY),
+                Ok(Some(_))
+            )
+        } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+            crate::autostart::native_host_manifest_paths(
+                crate::autostart::TargetOs::current(),
+                "chrome",
+                &home,
+                xdg.as_deref(),
+            )
+            .into_iter()
+            .any(|(_, p)| p.is_file())
+        } else {
+            false
+        }
+    }
+
+    pub fn extension_dir_path(&self) -> PathBuf {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let sibling = exe_dir.join("extension");
+        if sibling.is_dir() {
+            sibling
+        } else {
+            PathBuf::from("extension")
+        }
+    }
+
+    pub fn open_extension_folder(&mut self) {
+        let path = self.extension_dir_path();
+        if let Err(err) = Self::spawn_os_open_path(&path, false, false) {
+            self.browser_integration_status = Some((false, format!("打开扩展目录失败: {}", err)));
+        } else {
+            self.browser_integration_status =
+                Some((true, format!("已打开扩展目录: {}", path.display())));
+        }
+    }
+
+    pub fn install_browser_bridge_from_ui(&mut self, extension_id_raw: &str) {
+        let ext_id = extension_id_raw.trim();
+        if ext_id.is_empty() {
+            self.browser_integration_status =
+                Some((false, "请先粘贴 Chrome/Edge 扩展程序页面显示的 32 位扩展 ID".to_string()));
+            return;
+        }
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let nmhost_name = if cfg!(windows) {
+            "rustcatch-nmhost.exe"
+        } else {
+            "rustcatch-nmhost"
+        };
+        let nmhost_path = exe_dir.join(nmhost_name);
+        let manifest_json = serde_json::json!({
+            "name": "com.rustcatch.bridge",
+            "description": "RustCatch Native Messaging Host Bridge",
+            "path": nmhost_path.to_string_lossy(),
+            "type": "stdio",
+            "allowed_origins": [format!("chrome-extension://{}/", ext_id.trim_matches('/'))]
+        });
+        let data_dir = self
+            .state_store
+            .as_ref()
+            .map(|s| s.root_dir().to_path_buf())
+            .unwrap_or_else(crate::store::default_data_directory);
+        if let Err(err) = std::fs::create_dir_all(&data_dir) {
+            self.browser_integration_status = Some((false, format!("创建目录失败: {}", err)));
+            return;
+        }
+        let manifest_path = data_dir.join("com.rustcatch.bridge.json");
+        let body = serde_json::to_string_pretty(&manifest_json).unwrap_or_default();
+        if let Err(err) = std::fs::write(&manifest_path, &body) {
+            self.browser_integration_status = Some((false, format!("写入清单失败: {}", err)));
+            return;
+        }
+        let abs_manifest = std::fs::canonicalize(&manifest_path).unwrap_or(manifest_path);
+
+        if cfg!(windows) {
+            for subkey in [
+                crate::autostart::CHROME_NMH_SUBKEY,
+                crate::autostart::EDGE_NMH_SUBKEY,
+            ] {
+                if let Err(err) =
+                    crate::autostart::set_native_host_registry_at(subkey, Some(&abs_manifest))
+                {
+                    self.browser_integration_status =
+                        Some((false, format!("注册表写入失败: {}", err)));
+                    return;
+                }
+            }
+        } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+            for (browser, target) in crate::autostart::native_host_manifest_paths(
+                crate::autostart::TargetOs::current(),
+                "all",
+                &home,
+                xdg.as_deref(),
+            ) {
+                if browser == "firefox" {
+                    continue;
+                }
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(err) = std::fs::write(&target, &body) {
+                    self.browser_integration_status =
+                        Some((false, format!("写入 {} 清单失败: {}", browser, err)));
+                    return;
+                }
+            }
+        }
+
+        self.browser_extension_id = ext_id.to_string();
+        self.persist_state();
+        self.browser_integration_status = Some((
+            true,
+            format!("Chrome & Edge 桥接注册成功（清单: {}）", abs_manifest.display()),
+        ));
+    }
+
+    pub fn uninstall_browser_bridge_from_ui(&mut self) {
+        if cfg!(windows) {
+            for subkey in [
+                crate::autostart::CHROME_NMH_SUBKEY,
+                crate::autostart::EDGE_NMH_SUBKEY,
+            ] {
+                if let Err(err) = crate::autostart::set_native_host_registry_at(subkey, None) {
+                    self.browser_integration_status =
+                        Some((false, format!("卸载失败: {}", err)));
+                    return;
+                }
+            }
+        }
+        self.browser_integration_status = Some((true, "已移除 Chrome & Edge 桥接注册".to_string()));
     }
 
     pub fn apply_completion_action_draft(&mut self) {
@@ -1903,6 +2153,10 @@ impl RustCatchDesktopApp {
                 self.zip_preview_error = None;
                 self.open_dialog = Some(UiDialog::ZipPreview);
                 self.status_message = "已打开“远程 ZIP 预览”窗口".to_string();
+            }
+            AppAction::OpenBrowserIntegration => {
+                self.open_dialog = Some(UiDialog::BrowserIntegration);
+                self.status_message = "已打开“浏览器集成”向导窗口".to_string();
             }
             AppAction::OpenTaskLog => {
                 self.open_dialog = Some(UiDialog::TaskLog);

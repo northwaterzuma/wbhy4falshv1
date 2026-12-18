@@ -60,7 +60,59 @@ impl NativeHostSession {
         self.core_log_dir = Some(log_dir);
     }
 
-    fn forward_task_to_core(&self, task_id: &str) -> Result<serde_json::Value, String> {
+    fn should_autostart_core() -> bool {
+        !std::env::var("RUSTCATCH_DISABLE_NMHOST_AUTOSTART")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false)
+    }
+
+    fn ensure_core_running(data_dir: &Path, log_dir: Option<&Path>, gui_mode: bool) -> bool {
+        let Ok(cur_exe) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(bin_dir) = cur_exe.parent() else {
+            return false;
+        };
+        let core_name = if cfg!(windows) {
+            "rustcatch.exe"
+        } else {
+            "rustcatch"
+        };
+        let core_exe = bin_dir.join(core_name);
+        if !core_exe.is_file() {
+            return false;
+        }
+        let mut cmd = std::process::Command::new(&core_exe);
+        if !gui_mode {
+            cmd.arg("--headless");
+        }
+        cmd.arg("--data-dir").arg(data_dir);
+        if let Some(ld) = log_dir {
+            cmd.arg("--log-dir").arg(ld);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_err() {
+            return false;
+        }
+        let ep = data_dir.join("control.endpoint.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if ep.is_file() {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        false
+    }
+
+    fn forward_task_to_core(
+        &self,
+        task_id: &str,
+        prompt_dialog: bool,
+    ) -> Result<serde_json::Value, String> {
         let Some(ref data_dir) = self.core_data_dir else {
             return Err("Core IPC forwarding is not configured".to_string());
         };
@@ -72,7 +124,9 @@ impl NativeHostSession {
             "url".to_string(),
             serde_json::Value::String(task.worker_source_url.clone()),
         );
-        if !task.output.file_name_hint.trim().is_empty() {
+        if !task.output.file_name_hint.trim().is_empty()
+            && task.output.file_name_hint.trim() != "download.bin"
+        {
             args.insert(
                 "filename".to_string(),
                 serde_json::Value::String(task.output.file_name_hint.clone()),
@@ -92,14 +146,41 @@ impl NativeHostSession {
             "idempotency_key".to_string(),
             serde_json::Value::String(task.idempotency_key.clone()),
         );
+        if prompt_dialog {
+            args.insert(
+                "source".to_string(),
+                serde_json::Value::String("浏览器扩展".to_string()),
+            );
+        }
 
-        let resp = ControlIpcClient::send_request(
+        let ipc_cmd = if prompt_dialog {
+            "ui.prompt_download"
+        } else {
+            "task.add"
+        };
+        let resp = match ControlIpcClient::send_request(
             data_dir,
-            "task.add",
-            serde_json::Value::Object(args),
+            ipc_cmd,
+            serde_json::Value::Object(args.clone()),
             5000,
-        )
-        .map_err(|e| format!("{:?}", e))?;
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                if Self::should_autostart_core()
+                    && Self::ensure_core_running(data_dir, self.core_log_dir.as_deref(), prompt_dialog)
+                {
+                    ControlIpcClient::send_request(
+                        data_dir,
+                        ipc_cmd,
+                        serde_json::Value::Object(args),
+                        5000,
+                    )
+                    .map_err(|e| format!("{:?}", e))?
+                } else {
+                    return Err(format!("{:?}", err));
+                }
+            }
+        };
         if resp.ok {
             Ok(resp.data.unwrap_or_else(|| serde_json::json!({})))
         } else {
@@ -107,19 +188,19 @@ impl NativeHostSession {
                 .error
                 .as_ref()
                 .map(|e| e.message.clone())
-                .unwrap_or_else(|| "Core task.add rejected".to_string());
+                .unwrap_or_else(|| "Core IPC request rejected".to_string());
             Err(msg)
         }
     }
 
-    fn maybe_attach_core_forward(&self, resp: &mut BrowserBridgeResponse) {
+    fn maybe_attach_core_forward(&self, resp: &mut BrowserBridgeResponse, prompt_dialog: bool) {
         if self.core_data_dir.is_none() {
             return;
         }
         let Some(ref local_task_id) = resp.task_id else {
             return;
         };
-        let outcome = self.forward_task_to_core(local_task_id);
+        let outcome = self.forward_task_to_core(local_task_id, prompt_dialog);
         let obj = resp
             .data
             .get_or_insert_with(|| serde_json::json!({}));
@@ -127,6 +208,9 @@ impl NativeHostSession {
             match outcome {
                 Ok(core_val) => {
                     map.insert("forwarded_to_core".to_string(), serde_json::Value::Bool(true));
+                    if core_val.get("prompted").and_then(|v| v.as_bool()) == Some(true) {
+                        map.insert("prompted_dialog".to_string(), serde_json::Value::Bool(true));
+                    }
                     if let Some(cid) = core_val
                         .get("snapshot")
                         .and_then(|s| s.get("task_id"))
@@ -345,8 +429,9 @@ impl NativeHostSession {
                 let caller = self.bridge_caller(&authed_instance_id, &authed_profile_id);
                 let mut resp = self.coordinator.commit_handoff(&caller, &req.request_id, &req.idempotency_key,
                     &task_id, expected_revision, &token, dl_id, cancelled, now_epoch_ms);
+                let prompt_dialog = req.payload["prompt_dialog"].as_bool().unwrap_or(false);
                 if resp.status == ResponseStatus::Queued {
-                    self.maybe_attach_core_forward(&mut resp);
+                    self.maybe_attach_core_forward(&mut resp, prompt_dialog);
                 }
                 resp
             }
@@ -378,11 +463,12 @@ impl NativeHostSession {
                 let caller = self.bridge_caller(&authed_instance_id, &authed_profile_id);
                 let mut resp = self.coordinator.add_task(&caller, &req.request_id, &req.idempotency_key,
                     &source, output, context_ref, network_profile_id, media_intent);
+                let prompt_dialog = req.payload["prompt_dialog"].as_bool().unwrap_or(false);
                 if matches!(
                     resp.status,
                     ResponseStatus::Accepted | ResponseStatus::Ok | ResponseStatus::Queued
                 ) {
-                    self.maybe_attach_core_forward(&mut resp);
+                    self.maybe_attach_core_forward(&mut resp, prompt_dialog);
                 }
                 resp
             }

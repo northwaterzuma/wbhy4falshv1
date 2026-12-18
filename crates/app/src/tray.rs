@@ -166,6 +166,15 @@ mod win_tray {
         fn DestroyMenu(h_menu: Handle) -> Bool;
         fn GetCursorPos(lp_point: *mut Point) -> Bool;
         fn SetForegroundWindow(h_wnd: Handle) -> Bool;
+        fn SetWindowPos(
+            h_wnd: Handle,
+            h_wnd_insert_after: Handle,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> Bool;
         fn TrackPopupMenu(
             h_menu: Handle,
             u_flags: u32,
@@ -563,11 +572,34 @@ mod win_tray {
         let hwnd = hwnd_raw as Handle;
         const SW_SHOW: i32 = 5;
         const SW_RESTORE: i32 = 9;
+        const HWND_TOPMOST: Handle = (-1isize) as Handle;
+        const HWND_NOTOPMOST: Handle = (-2isize) as Handle;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_SHOWWINDOW: u32 = 0x0040;
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
             let _ = SetForegroundWindow(hwnd);
         }
     }
