@@ -1600,7 +1600,8 @@ impl RustCatchDesktopApp {
         } else {
             "rustcatch-nmhost"
         };
-        let nmhost_path = exe_dir.join(nmhost_name);
+        let nmhost_path =
+            crate::autostart::strip_windows_verbatim_prefix(&exe_dir.join(nmhost_name));
         let manifest_json = serde_json::json!({
             "name": "com.rustcatch.bridge",
             "description": "RustCatch Native Messaging Host Bridge",
@@ -1623,7 +1624,9 @@ impl RustCatchDesktopApp {
             self.browser_integration_status = Some((false, format!("写入清单失败: {}", err)));
             return;
         }
-        let abs_manifest = std::fs::canonicalize(&manifest_path).unwrap_or(manifest_path);
+        let abs_manifest = crate::autostart::strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(&manifest_path).unwrap_or(manifest_path),
+        );
 
         if cfg!(windows) {
             for subkey in [

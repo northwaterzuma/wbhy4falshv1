@@ -195,3 +195,22 @@ fn bilibili_url_routes_to_video_category_and_clears_address_bar() {
         app.add_url_input
     );
 }
+
+#[test]
+fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+    use mdm_app::autostart::strip_windows_verbatim_prefix;
+    use std::path::Path;
+
+    assert_eq!(
+        strip_windows_verbatim_prefix(Path::new(r"\\?\C:\dowload test\com.rustcatch.bridge.json")),
+        Path::new(r"C:\dowload test\com.rustcatch.bridge.json")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\rustcatch.json")),
+        Path::new(r"\\server\share\rustcatch.json")
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(Path::new("/Users/test/bridge.json")),
+        Path::new("/Users/test/bridge.json")
+    );
+}

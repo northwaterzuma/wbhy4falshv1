@@ -93,7 +93,12 @@
         },
         (res) => {
           if (chrome.runtime.lastError || !res || !res.ok) {
+            const reason =
+              (chrome.runtime.lastError && chrome.runtime.lastError.message) ||
+              (res && res.error) ||
+              "请先在 RustCatch 注册扩展 ID";
             dlBtn.textContent = "请先在 RustCatch 注册插件";
+            dlBtn.title = reason;
             dlBtn.style.background = "#c53030";
           } else if (res.prompted) {
             dlBtn.textContent = "已弹出下载框 ✓";

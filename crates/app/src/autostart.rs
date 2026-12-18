@@ -47,6 +47,19 @@ pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.rustcatch.app";
 pub const LINUX_AUTOSTART_DESKTOP_FILE: &str = "rustcatch.desktop";
 pub const NMH_MANIFEST_FILENAME: &str = "com.rustcatch.bridge.json";
 
+/// Strips the Windows `\\?\` or `\\?\UNC\` verbatim path prefix produced by `std::fs::canonicalize`
+/// because Chrome/Edge Native Messaging rejects `\\?\` paths in registry values and host manifests.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", unc_tail))
+    } else if let Some(drive_tail) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(drive_tail)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -616,7 +629,8 @@ mod win_reg {
             if status != ERROR_SUCCESS {
                 return Err(format!("RegCreateKeyExW 失败 (code={})", status));
             }
-            let val_str = path.to_string_lossy();
+            let clean_path = super::strip_windows_verbatim_prefix(path);
+            let val_str = clean_path.to_string_lossy();
             let data_w = to_wide_nul(&val_str);
             let byte_len = (data_w.len() * std::mem::size_of::<u16>()) as u32;
             let set_status = unsafe {

@@ -734,10 +734,14 @@ fn handle_register_host(
         return (0, rendered);
     }
 
-    let exe_path = host_args
-        .exe
-        .clone()
-        .unwrap_or_else(resolve_default_nmhost_exe);
+    let exe_path = mdm_app::autostart::strip_windows_verbatim_prefix(&PathBuf::from(
+        host_args
+            .exe
+            .clone()
+            .unwrap_or_else(resolve_default_nmhost_exe),
+    ))
+    .to_string_lossy()
+    .to_string();
     let chromium_manifest =
         generate_native_host_manifest(&exe_path, &[host_args.extension_id.clone()]);
     let firefox_manifest =
@@ -772,8 +776,9 @@ fn handle_register_host(
 
     let payload = if host_args.install {
         if target_os == TargetOs::Windows {
-            let abs_manifest =
-                std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
+            let abs_manifest = mdm_app::autostart::strip_windows_verbatim_prefix(
+                &std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone()),
+            );
             let mut results = serde_json::Map::new();
             for (name, subkey) in &win_targets {
                 if let Err(err) = set_native_host_registry_at(subkey, Some(&abs_manifest)) {
