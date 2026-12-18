@@ -389,4 +389,14 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50273844333` 4/4 `success`（Contract Suite 25/25；Windows/Ubuntu/macOS 三平台均 **127 passed across 40 binaries, max_failed=0, warns=0**）；本机解包执行 `verify_v050_release.py` 全过（`COMPONENT_LOCK=resolved_verified`、`ui prompt-download` 弹出 `DownloadInfo` 且 `hidden_to_tray=False`、`ui open-dialog browser` 正常、GUI `WorkingSet_MB=120.68`、`CLEAN_EXIT_CODE=0`）。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V050_RELEASE.md](docs/handoff/HANDOFF_V050_RELEASE.md)。
 
+## v0.5.1 – v0.5.2 修复与发布：去黑窗、B站 UTF-8 下载、微博/B站浮动条及退出清理（2026-12-18）
+
+- 提交与标签：
+  - [`v0.5.1`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.5.1)（`ad60637`，Release Run `50276600067` `success`，`213,656,150 B`，SHA-256 `0c4af839...29a02`；CI `50276590998` Win/Ubuntu 均 **129/40 passed, 0 warns**）。
+  - [`v0.5.2`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.5.2)（`5505b11`，**推荐最新正式版**，Release Run `50279470825` `success`，`rustcatch-win64-portable.zip` 大小 **213,653,301 B** / `203.76 MB`，SHA-256 `af0aad1a3195c84f3f7915a4da8bd1c178f897d35c25e34b28f4a3c95835e277`）。
+- 根因与改动：在 `main.rs` 启用 Release `windows_subsystem = "windows"` 并在 `runner.rs`/`ui.rs` 注入 `CREATE_NO_WINDOW` 消除控制台与 `tsf_oime.cpp` 日志窗口；新增 `looks_like_concatenated_url` 拼串拦截、提交后自动清空地址栏与 `×` 按钮，补全媒体页 `.mp4`/`视频 (Video)` 识别；在 `proc.rs`/`runner.rs` 为 `yt-dlp` 强制注入 `PYTHONUTF8=1`/`PYTHONIOENCODING=utf-8:replace` 并改用字节安全 `read_lossy_lines` 修复中文 Windows 下 B 站 `Errno 22 Invalid argument`；在 `extension/video.js`/`background.js` 穿透开放 Shadow DOM、支持 `<bwp-video>` 与微博 `opacity: 0` 海报容器及微博/B站规范视频页路由；在 `app.rs` 可见态退出分支置空 `ipc_server` 修复端点残留竞态。
+- CI 与本机解包实测：`main` Run `50279464504` 中 Contract Suite（`25/25`）、`windows-latest`（`155081858429`）与 `ubuntu-latest`（`155081858390`）均 `success` 且 **129 passed across 40 binaries, max_failed=0, warns=0**（`macos-latest` 归档时仍排队）；`verify_v052_release.py` 实测 `PE_SUBSYSTEM rustcatch.exe=2`、`WorkingSet_MB=114.16`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`，并实机完成 `https://www.bilibili.com/video/BV1cckXzrEo9?t=0.0` 下载（`BV1cckXzrEo9.mp4`，`198,141,164 B`，`ffprobe` 验证 `av1 1920x1080 + aac`）。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V052_RELEASE.md](docs/handoff/HANDOFF_V052_RELEASE.md)。
+
+
 
