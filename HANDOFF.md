@@ -398,5 +398,13 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50279464504` 中 Contract Suite（`25/25`）、`windows-latest`（`155081858429`）与 `ubuntu-latest`（`155081858390`）均 `success` 且 **129 passed across 40 binaries, max_failed=0, warns=0**（`macos-latest` 归档时仍排队）；`verify_v052_release.py` 实测 `PE_SUBSYSTEM rustcatch.exe=2`、`WorkingSet_MB=114.16`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`，并实机完成 `https://www.bilibili.com/video/BV1cckXzrEo9?t=0.0` 下载（`BV1cckXzrEo9.mp4`，`198,141,164 B`，`ffprobe` 验证 `av1 1920x1080 + aac`）。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V052_RELEASE.md](docs/handoff/HANDOFF_V052_RELEASE.md)。
 
+## v0.5.3 发布：修复 Windows 含空格路径「打开所在文件夹」跳回文档目录、多音轨碎片与扩展名遗漏（2026-12-18）
+
+- 提交与标签：`a4a2e71`（含 `c6c721a` Native Host 剥离 `\\?\` 前缀）已发布正式版 [`v0.5.3`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.5.3)（Release Run `50285739870` `success`，`rustcatch-win64-portable.zip` 大小 **213,662,775 B** / `203.76 MB`，SHA-256 `207ba448a8b1aef87e5e8958a5794c097367883cf55c7bb3e6e72f9dddbe970e`）。
+- 根因与改动：在 `autostart.rs` 新增 `normalize_windows_shell_path` 与 `format_windows_explorer_select_arg`，`ui.rs::spawn_os_open_path` 与 `cli::open_or_reveal_artifact` 改用 Windows `raw_arg` 传入 `/select,"<path>"` 解决路径含空格时 `explorer.exe` 回退打开「文档」目录的缺陷；`runner.rs::output_template` 补全 `.%(ext)s` 避免微博等单流视频落盘无后缀文件，`is_fragment` 支持 `f251-7`/`f251-drc` 多音轨碎片清理，`finalize_output` 保留无后缀大文件兜底查找。
+- CI 与本机解包实测：`main` Run `50285732162` 中 Contract Suite（`25/25`）、`windows-latest`（`155103135024`）与 `ubuntu-latest`（`155103135155`）均 `success` 且 **131 passed across 40 binaries, max_failed=0, warns=0**（`macos-latest` 归档检查时 `in_progress`）；`verify_v053_release.py` 实测 `PE_SUBSYSTEM rustcatch.exe=2`、`register-host` 清单无 `\\?\`、`doctor --verify-components` 正常、`ui prompt-download` 正常、GUI `WorkingSet_MB=115.24`、`CLEAN_EXIT_CODE=0`、`ENDPOINT_CLEANED_UP=True`。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V053_RELEASE.md](docs/handoff/HANDOFF_V053_RELEASE.md)。
+
+
 
 
