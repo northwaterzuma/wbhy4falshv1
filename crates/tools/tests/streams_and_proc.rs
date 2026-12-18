@@ -130,6 +130,16 @@ fn test_ytdlp_command_uses_locked_paths_and_no_shell_injection() {
             .iter()
             .any(|a| a.contains("&&") || a.contains("; "))
     );
+    assert!(
+        spec.clean_env
+            .iter()
+            .any(|(k, v)| k == "PYTHONUTF8" && v == "1")
+    );
+    assert!(
+        spec.clean_env
+            .iter()
+            .any(|(k, v)| k == "PYTHONIOENCODING" && v == "utf-8:replace")
+    );
 }
 
 #[test]

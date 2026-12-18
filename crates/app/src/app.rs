@@ -11,9 +11,11 @@ impl eframe::App for RustCatchDesktopApp {
         self.drain_worker_events();
         if self.drain_ipc_requests() {
             self.force_quit = true;
+            self.persist_state();
             if let Some(ref mut tray) = self.tray_handle {
                 tray.shutdown();
             }
+            self.ipc_server = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         for ev in self.drain_tray_events() {
@@ -30,6 +32,7 @@ impl eframe::App for RustCatchDesktopApp {
                     if let Some(ref mut tray) = self.tray_handle {
                         tray.shutdown();
                     }
+                    self.ipc_server = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -126,6 +129,7 @@ impl eframe::App for RustCatchDesktopApp {
                         if let Some(ref mut tray) = self.tray_handle {
                             tray.shutdown();
                         }
+                        self.ipc_server = None;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });

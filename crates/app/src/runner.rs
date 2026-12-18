@@ -575,6 +575,23 @@ fn is_fragment(name: &str, stem: &str) -> bool {
     !digits.is_empty() && rest[digits.len()..].starts_with('.')
 }
 
+fn read_lossy_lines<R: std::io::Read, F: FnMut(String)>(reader: R, mut on_line: F) {
+    let mut br = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+                    buf.pop();
+                }
+                on_line(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+    }
+}
+
 fn apply_no_window(_cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -1148,7 +1165,10 @@ fn handle_request(
             }
         }
         command.envs(spec.clean_env.clone());
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let mut child = ManagedChild::spawn(&mut command).map_err(|error| ErrorDetail {
             code: ErrorCode::ToolUnavailable,
@@ -1162,7 +1182,7 @@ fn handle_request(
         let dialogue_err = Arc::clone(&dialogue);
         let stderr_thread = thread::spawn(move || {
             let mut collected = Vec::new();
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            read_lossy_lines(stderr, |line| {
                 dialogue_err.record(
                     "ytdlp_stderr",
                     SiteDialogueDetails {
@@ -1171,7 +1191,7 @@ fn handle_request(
                     },
                 );
                 collected.push(line);
-            }
+            });
             collected.join("\n")
         });
 
@@ -1181,18 +1201,7 @@ fn handle_request(
         let dialogue_out = Arc::clone(&dialogue);
         let stdout_thread = thread::spawn(move || {
             let mut stdout_lines = Vec::new();
-            for line_result in BufReader::new(stdout).lines() {
-                let line = match line_result {
-                    Ok(line) => line,
-                    Err(error) => {
-                        log(
-                            &stdout_tx,
-                            &stdout_task_id,
-                            format!("读取 stdout 失败: {}", error),
-                        );
-                        break;
-                    }
-                };
+            read_lossy_lines(stdout, |line| {
                 if let Some(prog) = parse_ytdlp_progress_line(&line) {
                     let _ = stdout_tx.send(WorkerEvent::Progress {
                         task_id: stdout_task_id.clone(),
@@ -1201,7 +1210,7 @@ fn handle_request(
                         total_bytes: prog.total_bytes,
                         speed_bps: prog.speed_bps,
                     });
-                    continue;
+                    return;
                 }
                 dialogue_out.record(
                     "ytdlp_stdout",
@@ -1212,7 +1221,7 @@ fn handle_request(
                 );
                 log(&stdout_tx, &stdout_task_id, line.clone());
                 stdout_lines.push(line);
-            }
+            });
             stdout_lines
         });
 

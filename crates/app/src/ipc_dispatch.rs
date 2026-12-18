@@ -67,7 +67,11 @@ fn err_response(err: ErrorDetail) -> IpcResponse {
     }
 }
 
-fn infer_filename_for_url(parsed: &url::Url, media_id: Option<&str>) -> String {
+fn infer_filename_for_url(
+    parsed: &url::Url,
+    media_id: Option<&str>,
+    is_media_site: bool,
+) -> String {
     if let Some(id) = media_id {
         return format!("youtube_{}.mp4", safe_file_stem(id));
     }
@@ -79,6 +83,8 @@ fn infer_filename_for_url(parsed: &url::Url, media_id: Option<&str>) -> String {
     let stem = safe_file_stem(&last_segment);
     if stem.contains('.') {
         stem
+    } else if is_media_site {
+        format!("{}.mp4", stem)
     } else {
         format!("{}.bin", stem)
     }
@@ -324,6 +330,13 @@ impl RustCatchDesktopApp {
         let Some(raw_url) = args.get("url").and_then(|v| v.as_str()).map(str::trim) else {
             return IpcResponse::err(2, ErrorCode::InvalidRequest, "Missing 'url'");
         };
+        if Self::looks_like_concatenated_url(raw_url) {
+            return IpcResponse::err(
+                2,
+                ErrorCode::InvalidRequest,
+                "URL appears to contain multiple concatenated links; clear and paste a single URL",
+            );
+        }
         let parsed = match url::Url::parse(raw_url) {
             Ok(u) if matches!(u.scheme(), "http" | "https" | "ftp" | "ftps") => u,
             Ok(u) if u.scheme().eq_ignore_ascii_case("sftp") => {
@@ -358,13 +371,17 @@ impl RustCatchDesktopApp {
 
         let yt_identity = extract_youtube_identity(raw_url);
         let media_id = yt_identity.as_ref().map(|(_, id)| id.clone());
+        let media_intent = media_id.as_ref().map(|_| default_media_intent());
+        let routed_engine = select_download_engine(raw_url, media_intent.as_ref(), engine_mode);
+        let is_media_site = media_id.is_some() || routed_engine == "ytdlp";
+
         let file_name = args
             .get("filename")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| infer_filename_for_url(&parsed, media_id.as_deref()));
+            .unwrap_or_else(|| infer_filename_for_url(&parsed, media_id.as_deref(), is_media_site));
 
         if let Err(err) = sanitize_file_name(&file_name) {
             return err_response(err);
@@ -386,9 +403,6 @@ impl RustCatchDesktopApp {
             .filter(|s| !s.is_empty())
             .unwrap_or("main")
             .to_string();
-
-        let media_intent = media_id.as_ref().map(|_| default_media_intent());
-        let routed_engine = select_download_engine(raw_url, media_intent.as_ref(), engine_mode);
 
         let source = if matches!(routed_engine, "native_http" | "native_ftp") {
             SourceSpec::DirectHttp {
@@ -450,7 +464,7 @@ impl RustCatchDesktopApp {
         } else if let Some(rec) = self.coordinator.tasks.get_mut(&task_id) {
             rec.category = crate::model::infer_category_with_rules(
                 &file_name,
-                rec.media_intent.is_some(),
+                is_media_site,
                 &self.category_rules,
             );
         }
@@ -801,7 +815,8 @@ impl RustCatchDesktopApp {
         let media_id = yt.as_ref().map(|(_, id)| id.clone());
         let intent = media_id.as_ref().map(|_| default_media_intent());
         let engine = select_download_engine(raw_url, intent.as_ref(), DownloadEngineMode::Auto);
-        let suggested = infer_filename_for_url(&parsed, media_id.as_deref());
+        let suggested =
+            infer_filename_for_url(&parsed, media_id.as_deref(), media_id.is_some() || engine == "ytdlp");
         IpcResponse::ok(serde_json::json!({
             "url_redacted": crate::site_log::LogRedactor::redact_url(raw_url),
             "routed_engine": engine,

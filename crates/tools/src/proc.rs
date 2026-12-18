@@ -97,6 +97,8 @@ pub fn build_ytdlp_command_with_options(
                 .to_string(),
         ),
         ("NO_COLOR".to_string(), "1".to_string()),
+        ("PYTHONUTF8".to_string(), "1".to_string()),
+        ("PYTHONIOENCODING".to_string(), "utf-8:replace".to_string()),
     ];
 
     Ok(ControlledCommandSpec {
