@@ -46,7 +46,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           badge.className = "badge";
           badge.textContent = String(item.kind || "media").toUpperCase();
           left.appendChild(badge);
-          left.appendChild(document.createTextNode(String(item.filename || item.url)));
+          const sizeBytes = Number(item.contentLength || 0);
+          const sizeSuffix =
+            sizeBytes >= 1024 * 1024
+              ? ` (${(sizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+              : sizeBytes >= 1024
+              ? ` (${Math.round(sizeBytes / 1024)} KB)`
+              : "";
+          left.appendChild(document.createTextNode(`${String(item.filename || item.url)}${sizeSuffix}`));
           const btn = document.createElement("button");
           btn.className = "btn";
           btn.textContent = "下载";
@@ -58,7 +65,8 @@ document.addEventListener("DOMContentLoaded", async () => {
                 url: item.url,
                 filename: item.filename,
                 kind: item.kind,
-                pageUrl: activeTab ? activeTab.url : item.url
+                pageUrl: activeTab ? activeTab.url : item.url,
+                referer: item.referer || (activeTab ? activeTab.url : null)
               },
               (res) => {
                 msgEl.textContent = res && res.ok ? "已加入 RustCatch 下载队列" : `发送失败: ${(res && res.error) || "未知错误"}`;

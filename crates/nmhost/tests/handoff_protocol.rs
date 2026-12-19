@@ -245,3 +245,44 @@ fn test_profile_switch_within_session_rejected() {
     }));
     assert_eq!(r2.error.unwrap().code, ErrorCode::PermissionDenied);
 }
+
+#[test]
+fn test_hls_source_accepts_present_or_missing_candidate_id() {
+    let mut s = session();
+    let (_, _) = authenticate(&mut s);
+
+    let r_with = frame(&mut s, "task.add", "hls-1", "idem-hls-1", json!({
+        "source": {
+            "kind": "hls",
+            "url": "https://cdn.example.com/hls/master.m3u8",
+            "page_url": "https://missav.ws/en/ftkd-030",
+            "candidate_id": "cand-1"
+        },
+        "output": output(),
+        "context_ref": null,
+        "network_profile_id": "system-default",
+        "media_intent": null
+    }));
+    assert!(
+        matches!(r_with.status, ResponseStatus::Accepted | ResponseStatus::Ok | ResponseStatus::Queued),
+        "expected HLS task.add with candidate_id to succeed, got {:?}",
+        r_with
+    );
+
+    let r_without = frame(&mut s, "task.add", "hls-2", "idem-hls-2", json!({
+        "source": {
+            "kind": "hls",
+            "url": "https://cdn.example.com/hls/master2.m3u8",
+            "page_url": "https://missav.ws/en/ftkd-030"
+        },
+        "output": output(),
+        "context_ref": null,
+        "network_profile_id": "system-default",
+        "media_intent": null
+    }));
+    assert!(
+        matches!(r_without.status, ResponseStatus::Accepted | ResponseStatus::Ok | ResponseStatus::Queued),
+        "expected HLS task.add without candidate_id to succeed via serde default, got {:?}",
+        r_without
+    );
+}

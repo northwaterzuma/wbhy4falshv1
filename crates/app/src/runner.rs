@@ -958,6 +958,19 @@ fn configure_ytdlp_child_env(
     command.envs(clean_env.iter().cloned());
 }
 
+fn needs_chrome_tls_fallback(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "unexpected_eof_while_reading",
+        "eof occurred in violation of protocol",
+        "_ssl.c",
+        "http error 403",
+        "cloudflare",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn probe_media_formats_with_locked_ytdlp(
     page_url: &str,
     normalized_net_mode: &str,
@@ -984,73 +997,84 @@ fn probe_media_formats_with_locked_ytdlp(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let spec = build_ytdlp_probe_command(
-        &ytdlp_bin,
-        &deno_bin,
-        YtdlpCommandOptions {
-            proxy_arg: ytdlp_proxy_arg,
-            cookies_file: cookies_path.as_deref(),
-            referer,
-        },
-        page_url,
-    )
-    .map_err(|e| e.message)?;
+    let run_probe_once = |impersonate_chrome: bool| -> Result<(bool, Vec<String>, String), String> {
+        let spec = build_ytdlp_probe_command(
+            &ytdlp_bin,
+            &deno_bin,
+            YtdlpCommandOptions {
+                proxy_arg: ytdlp_proxy_arg,
+                cookies_file: cookies_path.as_deref(),
+                referer,
+                impersonate_chrome,
+                legacy_ssl: true,
+                ..Default::default()
+            },
+            page_url,
+        )
+        .map_err(|e| e.message)?;
 
-    let mut command = Command::new(&spec.executable);
-    apply_no_window(&mut command);
-    command.args(&spec.args);
-    configure_ytdlp_child_env(&mut command, normalized_net_mode, &spec.clean_env);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        let mut command = Command::new(&spec.executable);
+        apply_no_window(&mut command);
+        command.args(&spec.args);
+        configure_ytdlp_child_env(&mut command, normalized_net_mode, &spec.clean_env);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-    let mut child = ManagedChild::spawn(&mut command)
-        .map_err(|e| format!("启动 yt-dlp 探测失败: {}", e))?;
-    let stdout = child.take_stdout().expect("stdout piped");
-    let stderr = child.take_stderr().expect("stderr piped");
+        let mut child = ManagedChild::spawn(&mut command)
+            .map_err(|e| format!("启动 yt-dlp 探测失败: {}", e))?;
+        let stdout = child.take_stdout().expect("stdout piped");
+        let stderr = child.take_stderr().expect("stderr piped");
 
-    let stdout_thread = thread::spawn(move || {
-        let mut lines = Vec::new();
-        read_lossy_lines(stdout, |line| {
-            if !line.trim().is_empty() {
-                lines.push(line);
-            }
-        });
-        lines
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut lines = Vec::new();
-        read_lossy_lines(stderr, |line| {
-            if !line.trim().is_empty() {
-                lines.push(line);
-            }
-        });
-        lines.join("\n")
-    });
-
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    child.kill_tree();
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
-                    return Err("分辨率探测超时（已保留预设分辨率供选择）".to_string());
+        let stdout_thread = thread::spawn(move || {
+            let mut lines = Vec::new();
+            read_lossy_lines(stdout, |line| {
+                if !line.trim().is_empty() {
+                    lines.push(line);
                 }
-                thread::sleep(Duration::from_millis(40));
+            });
+            lines
+        });
+        let stderr_thread = thread::spawn(move || {
+            let mut lines = Vec::new();
+            read_lossy_lines(stderr, |line| {
+                if !line.trim().is_empty() {
+                    lines.push(line);
+                }
+            });
+            lines.join("\n")
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        child.kill_tree();
+                        let _ = stdout_thread.join();
+                        let _ = stderr_thread.join();
+                        return Err("分辨率探测超时（已保留预设分辨率供选择）".to_string());
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(e) => {
+                    child.kill_tree();
+                    return Err(format!("等待探测进程失败: {}", e));
+                }
             }
-            Err(e) => {
-                child.kill_tree();
-                return Err(format!("等待探测进程失败: {}", e));
-            }
-        }
+        };
+        let out_lines = stdout_thread.join().unwrap_or_default();
+        let err_text = stderr_thread.join().unwrap_or_default();
+        Ok((status.success(), out_lines, err_text))
     };
-    let out_lines = stdout_thread.join().unwrap_or_default();
-    let err_text = stderr_thread.join().unwrap_or_default();
-    if !status.success() {
+
+    let (mut ok, mut out_lines, mut err_text) = run_probe_once(false)?;
+    if !ok && needs_chrome_tls_fallback(&err_text) {
+        (ok, out_lines, err_text) = run_probe_once(true)?;
+    }
+    if !ok {
         let short_err = err_text
             .lines()
             .rev()
@@ -1655,7 +1679,10 @@ fn handle_request(
         }
     }
 
-    let run_once = |page_url: &str| -> Result<RunOnceOutcome, ErrorDetail> {
+    let run_once = |page_url: &str,
+                    impersonate_chrome: bool,
+                    fragment_concurrency: u8|
+     -> Result<RunOnceOutcome, ErrorDetail> {
         let spec = build_ytdlp_command_with_options(
             &ytdlp_bin,
             ffmpeg_bin.parent().unwrap_or(&root),
@@ -1664,11 +1691,14 @@ fn handle_request(
                 proxy_arg: ytdlp_proxy_arg,
                 cookies_file: cookies_path.as_deref(),
                 referer: request.referer.as_deref(),
+                impersonate_chrome,
+                legacy_ssl: true,
+                http_chunk_size: Some("10M"),
             },
             &format_expr(request.media_intent.as_ref()),
             &output_template(&request, &out_dir),
             page_url,
-            4,
+            fragment_concurrency,
         )?;
         log(
             event_tx,
@@ -1805,7 +1835,7 @@ fn handle_request(
     };
 
     let mut current_url = request.page_url.clone();
-    let (success, stderr_text) = match run_once(&current_url) {
+    let (success, stderr_text) = match run_once(&current_url, false, 4) {
         Ok(RunOnceOutcome::Cancelled) => {
             dialogue.finish(
                 "cancelled",
@@ -1850,12 +1880,59 @@ fn handle_request(
                     },
                 );
                 current_url = real_url;
-                match run_once(&current_url) {
+                match run_once(&current_url, false, 4) {
                     Ok(RunOnceOutcome::Cancelled) => {
                         dialogue.finish(
                             "cancelled",
                             Some("Cancelled"),
                             Some("Cancelled during redirect retry"),
+                        );
+                        let _ = event_tx.send(WorkerEvent::Cancelled {
+                            task_id: request.task_id,
+                            attempt_id: request.attempt_id,
+                        });
+                        return;
+                    }
+                    Ok(RunOnceOutcome::Finished {
+                        success: ok,
+                        stderr: err,
+                        ..
+                    }) => (ok, err),
+                    Err(error) => {
+                        dialogue.finish(
+                            "failed",
+                            Some(&format!("{:?}", error.code)),
+                            Some(&error.message),
+                        );
+                        fail(event_tx, &request.task_id, &request.attempt_id, error);
+                        return;
+                    }
+                }
+            } else if needs_chrome_tls_fallback(&stderr)
+                || needs_chrome_tls_fallback(&stdout_lines.join("\n"))
+            {
+                log(
+                    event_tx,
+                    &request.task_id,
+                    "检测到 TLS/SSL 连接异常中断或 TLS 指纹拦截，自动切换 Chrome TLS 引擎 (--impersonate chrome) 单并发重试...",
+                );
+                dialogue.record(
+                    "tls_fallback",
+                    SiteDialogueDetails {
+                        url: Some(current_url.clone()),
+                        hint_for_ai: Some(
+                            "Retrying once with --impersonate chrome and single fragment concurrency"
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                );
+                match run_once(&current_url, true, 1) {
+                    Ok(RunOnceOutcome::Cancelled) => {
+                        dialogue.finish(
+                            "cancelled",
+                            Some("Cancelled"),
+                            Some("Cancelled during Chrome TLS fallback retry"),
                         );
                         let _ = event_tx.send(WorkerEvent::Cancelled {
                             task_id: request.task_id,

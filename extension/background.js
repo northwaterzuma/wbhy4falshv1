@@ -145,12 +145,31 @@ function isDirectNonBlobHttpUrl(rawUrl) {
   }
 }
 
+function getContentLength(headers) {
+  if (!Array.isArray(headers)) return 0;
+  const cl = headers.find((h) => h.name && h.name.toLowerCase() === "content-length");
+  const n = cl && cl.value ? parseInt(String(cl.value).trim(), 10) : 0;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function isAdOrChunkVideo(parsed, contentLength) {
+  const lowerPath = parsed.pathname.toLowerCase();
+  if (/_(?:144|180|240)p_h264_\d+_/i.test(lowerPath)) return true;
+  if (/(?:^|[_-])(?:chunk|segment|frag|part)[_-]?\d+\.(?:mp4|m4s|webm)$/i.test(lowerPath)) {
+    return true;
+  }
+  if (contentLength > 0 && contentLength < 512 * 1024) return true;
+  return false;
+}
+
 function isMediaResourceUrl(url, headers) {
   if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
     return null;
   }
+  const contentLength = getContentLength(headers);
+  let parsed;
   try {
-    const parsed = new URL(url);
+    parsed = new URL(url);
     const host = parsed.hostname.toLowerCase();
     // Filter raw googlevideo media chunks; canonical YouTube page goes via yt-dlp.
     if (host === "googlevideo.com" || host.endsWith(".googlevideo.com")) {
@@ -170,8 +189,12 @@ function isMediaResourceUrl(url, headers) {
     const lowerPathAndQuery = `${lowerPath}${parsed.search.toLowerCase()}`;
     if (lowerPathAndQuery.includes(".m3u8")) return "hls";
     if (lowerPathAndQuery.includes(".mpd")) return "dash";
-    if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v")) return "mp4";
-    if (lowerPath.endsWith(".webm")) return "webm";
+    if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v")) {
+      return isAdOrChunkVideo(parsed, contentLength) ? null : "mp4";
+    }
+    if (lowerPath.endsWith(".webm")) {
+      return isAdOrChunkVideo(parsed, contentLength) ? null : "webm";
+    }
   } catch (_) {
     return null;
   }
@@ -181,7 +204,10 @@ function isMediaResourceUrl(url, headers) {
     if (val.includes("video/mp2t")) return null;
     if (val.includes("application/vnd.apple.mpegurl") || val.includes("application/x-mpegurl")) return "hls";
     if (val.includes("application/dash+xml")) return "dash";
-    if (val.startsWith("video/")) return val.slice(6).split(";")[0] || "video";
+    if (val.startsWith("video/")) {
+      if (isAdOrChunkVideo(parsed, contentLength)) return null;
+      return val.slice(6).split(";")[0] || "video";
+    }
   }
   return null;
 }
@@ -397,8 +423,10 @@ async function sendDirectTaskToCore(
   const source =
     kind === "page_url"
       ? { kind: "page_url", url, page_url: pageUrl || url, platform_media_id: null }
+      : kind === "hls" || kind === "dash"
+      ? { kind, url, page_url: pageUrl || url, candidate_id: rid }
       : {
-          kind: kind === "hls" ? "hls" : kind === "dash" ? "dash" : "direct_http",
+          kind: "direct_http",
           url,
           page_url: pageUrl || url,
           method: "GET",
@@ -609,15 +637,27 @@ function filenameFromUrl(rawUrl, fallbackExt) {
 
 function filenameFromTitle(rawTitle, fallbackExt = "mp4") {
   if (!rawTitle || typeof rawTitle !== "string") return "";
-  const cleaned = rawTitle
+  let cleaned = rawTitle
     .replace(/[\\/:*?"<>|\r\n]+/g, "_")
+    .replace(/\.{2,}/g, "_")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/^[.\s_]+|[.\s_]+$/g, "")
-    .slice(0, 96)
-    .trim();
+    .replace(/^[.\s_]+|[.\s_]+$/g, "");
   if (!cleaned) return "";
-  return `${cleaned}.${fallbackExt || "mp4"}`;
+  const encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+  const chars = Array.from(cleaned);
+  let out = "";
+  let byteLen = 0;
+  for (const ch of chars) {
+    if (out.length >= 60) break;
+    const chBytes = encoder ? encoder.encode(ch).length : 3;
+    if (byteLen + chBytes > 120) break;
+    out += ch;
+    byteLen += chBytes;
+  }
+  out = out.trim().replace(/^[.\s_]+|[.\s_]+$/g, "");
+  if (!out) return "";
+  return `${out}.${fallbackExt || "mp4"}`;
 }
 
 function scoreMediaCandidate(cand) {
@@ -629,6 +669,10 @@ function scoreMediaCandidate(cand) {
   if (cand.kind === "hls") {
     if (u.includes("master") || u.includes("playlist") || u.includes("index")) score += 25;
     if (u.includes("chunklist") || /\/(240|360|480|720|1080)p\//.test(u)) score -= 10;
+  } else {
+    const bytes = Number(cand.contentLength || 0);
+    if (bytes >= 5 * 1024 * 1024) score += 15;
+    else if (bytes >= 1024 * 1024) score += 5;
   }
   return score;
 }
@@ -716,17 +760,36 @@ if (typeof chrome !== "undefined" && chrome.webRequest) {
         tabMap = new Map();
         tabMediaCandidates.set(details.tabId, tabMap);
       }
-      if (tabMap.size >= MAX_CANDIDATES_PER_TAB && !tabMap.has(details.url)) {
-        return;
-      }
-      tabMap.set(details.url, {
+      const contentLength = getContentLength(details.responseHeaders);
+      const newCand = {
         url: details.url,
         kind,
         filename: filenameFromUrl(details.url, kind),
         referer: reqReferer,
+        contentLength,
         navEpoch: getNavEpoch(details.tabId),
         ts: Date.now()
-      });
+      };
+      if (tabMap.size >= MAX_CANDIDATES_PER_TAB && !tabMap.has(details.url)) {
+        let evictKey = null;
+        let evictScore = Infinity;
+        let evictTs = Infinity;
+        for (const [k, existing] of tabMap.entries()) {
+          if (existing.kind === "hls" || existing.kind === "dash") continue;
+          const sc = scoreMediaCandidate(existing);
+          if (sc < evictScore || (sc === evictScore && (existing.ts || 0) < evictTs)) {
+            evictKey = k;
+            evictScore = sc;
+            evictTs = existing.ts || 0;
+          }
+        }
+        if (evictKey !== null) {
+          tabMap.delete(evictKey);
+        } else if (kind !== "hls" && kind !== "dash") {
+          return;
+        }
+      }
+      tabMap.set(details.url, newCand);
     },
     { urls: ["http://*/*", "https://*/*"] },
     ["responseHeaders"]
@@ -891,7 +954,10 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         const connected = await nativeClient.ensureConnected();
         const tabId = msg.tabId;
         const list = tabId != null && tabMediaCandidates.has(tabId)
-          ? Array.from(tabMediaCandidates.get(tabId).values())
+          ? Array.from(tabMediaCandidates.get(tabId).values()).sort((a, b) => {
+              const diff = scoreMediaCandidate(b) - scoreMediaCandidate(a);
+              return diff !== 0 ? diff : (b.ts || 0) - (a.ts || 0);
+            })
           : [];
         sendResponse({
           connected,

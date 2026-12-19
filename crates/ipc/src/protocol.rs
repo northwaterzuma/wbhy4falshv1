@@ -102,16 +102,19 @@ pub enum SourceSpec {
     Hls {
         url: String,
         page_url: String,
+        #[serde(default)]
         candidate_id: String,
     },
     Dash {
         url: String,
         page_url: String,
+        #[serde(default)]
         candidate_id: String,
     },
     CapturedFile {
         url: String,
         page_url: String,
+        #[serde(default)]
         candidate_id: String,
     },
 }

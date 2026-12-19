@@ -94,6 +94,8 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
 
     let is_weibo_visitor = lower.contains("passport.weibo.com/visitor")
         || lower.contains("weibo.com/visitor");
+    let is_ssl_eof = lower.contains("unexpected_eof_while_reading")
+        || lower.contains("eof occurred in violation of protocol");
     let message = match category {
         YtDlpErrorCategory::IpBlocked => {
             "当前代理/出口 IP 被目标站点接口 HTTP 403 风控拦截（仅返回缩略图或拒绝访问）；请切换干净代理节点，或在选项中配置登录态 cookies.txt 后重试".to_string()
@@ -103,6 +105,9 @@ pub fn classify_ytdlp_stderr(stderr: &str) -> (YtDlpErrorCategory, ErrorDetail) 
         }
         YtDlpErrorCategory::AuthRequired if is_weibo_visitor => {
             "微博触发访客/登录校验（或抓取到首页链接而非单条视频）；请先播放视频 1 秒后再点击下载按钮，或打开单条视频页（/tv/show/...），或在设置中配置 cookies.txt 后重试".to_string()
+        }
+        YtDlpErrorCategory::Network if is_ssl_eof => {
+            "目标站点或代理 TLS/SSL 连接异常中断（UNEXPECTED_EOF_WHILE_READING，已自动尝试 Chrome TLS 指纹回退仍失败）；请检查代理节点稳定性或在「设置 -> 网络模式」切换 direct / manual 后重试".to_string()
         }
         _ => format!("Media pipeline classified error as {:?}", category),
     };

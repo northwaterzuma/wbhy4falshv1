@@ -21,6 +21,12 @@ pub struct YtdlpCommandOptions<'a> {
     pub cookies_file: Option<&'a Path>,
     /// Optional HTTP `Referer` header passed via `--referer <url>`.
     pub referer: Option<&'a str>,
+    /// Impersonate Chrome TLS/HTTP fingerprint via `--impersonate chrome`.
+    pub impersonate_chrome: bool,
+    /// Allow legacy SSL/TLS server connect via `--legacy-server-connect`.
+    pub legacy_ssl: bool,
+    /// Optional HTTP chunk size (e.g. `"10M"`) passed via `--http-chunk-size` on download.
+    pub http_chunk_size: Option<&'a str>,
 }
 
 fn push_ytdlp_common_options(
@@ -63,6 +69,13 @@ fn push_ytdlp_common_options(
             args.push(trimmed.to_string());
         }
     }
+    if options.legacy_ssl {
+        args.push("--legacy-server-connect".to_string());
+    }
+    if options.impersonate_chrome {
+        args.push("--impersonate".to_string());
+        args.push("chrome".to_string());
+    }
     Ok(())
 }
 
@@ -102,6 +115,21 @@ pub fn build_ytdlp_command_with_options(
         ffmpeg_dir.to_string_lossy().to_string(),
     ];
     push_ytdlp_common_options(&mut args, &options)?;
+    if let Some(chunk_size) = options.http_chunk_size {
+        let trimmed = chunk_size.trim();
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('-') || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(ErrorDetail {
+                    code: ErrorCode::InvalidRequest,
+                    message: "Invalid http chunk size".to_string(),
+                    retryable: false,
+                    retry_after_ms: None,
+                });
+            }
+            args.push("--http-chunk-size".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
     args.extend([
         "--js-runtimes".to_string(),
         format!("deno:{}", deno_bin.to_string_lossy()),
@@ -202,6 +230,7 @@ pub fn build_ytdlp_command(
             proxy_arg,
             cookies_file: None,
             referer: None,
+            ..Default::default()
         },
         format_expr,
         output_template,

@@ -114,6 +114,18 @@ ERROR: Unsupported URL: https://passport.weibo.com/visitor/visitor?entry=miniblo
     assert!(detail.message.contains("cookies.txt"));
 }
 
+#[test]
+fn test_ssl_unexpected_eof_classifies_as_network_with_tls_hint() {
+    let real_stderr = "\
+ERROR: [download] Got error: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1087). Giving up after 10 retries";
+    let (cat, detail) = classify_ytdlp_stderr(real_stderr);
+    assert_eq!(cat, YtDlpErrorCategory::Network);
+    assert_eq!(detail.code, mdm_ipc::ErrorCode::NetworkError);
+    assert!(detail.retryable);
+    assert!(detail.message.contains("UNEXPECTED_EOF_WHILE_READING"));
+    assert!(detail.message.contains("Chrome TLS"));
+}
+
 // ---------- TEST-07D: format selection ----------
 
 #[test]

@@ -175,6 +175,7 @@ fn test_ytdlp_probe_command_builds_dump_json_and_rejects_unsafe_url() {
             proxy_arg: Some("http://127.0.0.1:7890"),
             cookies_file: None,
             referer: None,
+            ..Default::default()
         },
         "https://www.youtube.com/watch?v=abc123",
     )
@@ -213,6 +214,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
             proxy_arg: Some(""),
             cookies_file: None,
             referer: None,
+            ..Default::default()
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -232,6 +234,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
             proxy_arg: None,
             cookies_file: None,
             referer: None,
+            ..Default::default()
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -250,6 +253,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
             proxy_arg: Some("http://127.0.0.1:7897"),
             cookies_file: Some(Path::new("C:/Users/admin/cookies.txt")),
             referer: None,
+            ..Default::default()
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -268,6 +272,7 @@ fn test_ytdlp_command_options_proxy_modes_and_cookies() {
             proxy_arg: None,
             cookies_file: Some(Path::new("--exec=calc")),
             referer: None,
+            ..Default::default()
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -395,6 +400,50 @@ fn test_component_verification_cache_avoids_redundant_hashing_and_detects_tamper
 }
 
 #[test]
+fn test_ytdlp_tls_fallback_and_chunk_size_options() {
+    use mdm_tools::{YtdlpCommandOptions, build_ytdlp_command_with_options};
+
+    let spec = build_ytdlp_command_with_options(
+        Path::new("yt-dlp.exe"),
+        Path::new("ffmpeg"),
+        Path::new("deno.exe"),
+        YtdlpCommandOptions {
+            impersonate_chrome: true,
+            legacy_ssl: true,
+            http_chunk_size: Some("10M"),
+            ..Default::default()
+        },
+        "bv*+ba/b",
+        "%(id)s.%(ext)s",
+        "https://www.bilibili.com/video/BV1cckXzrEo9",
+        1,
+    )
+    .unwrap();
+    let imp_idx = spec.args.iter().position(|a| a == "--impersonate").unwrap();
+    assert_eq!(spec.args[imp_idx + 1], "chrome");
+    assert!(spec.args.contains(&"--legacy-server-connect".to_string()));
+    let chunk_idx = spec.args.iter().position(|a| a == "--http-chunk-size").unwrap();
+    assert_eq!(spec.args[chunk_idx + 1], "10M");
+
+    assert!(
+        build_ytdlp_command_with_options(
+            Path::new("yt-dlp.exe"),
+            Path::new("ffmpeg"),
+            Path::new("deno.exe"),
+            YtdlpCommandOptions {
+                http_chunk_size: Some("--exec=calc"),
+                ..Default::default()
+            },
+            "bv*+ba/b",
+            "%(id)s.%(ext)s",
+            "https://www.bilibili.com/video/BV1cckXzrEo9",
+            1,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn test_ytdlp_command_and_probe_honor_valid_referer_and_reject_unsafe_referer() {
     use mdm_tools::{
         YtdlpCommandOptions, build_ytdlp_command_with_options, build_ytdlp_probe_command,
@@ -408,6 +457,7 @@ fn test_ytdlp_command_and_probe_honor_valid_referer_and_reject_unsafe_referer() 
             proxy_arg: None,
             cookies_file: None,
             referer: Some("https://missav.ws/dm86/en/dasd-476"),
+            ..Default::default()
         },
         "bv*+ba/b",
         "%(id)s.%(ext)s",
@@ -425,6 +475,7 @@ fn test_ytdlp_command_and_probe_honor_valid_referer_and_reject_unsafe_referer() 
             proxy_arg: None,
             cookies_file: None,
             referer: Some("https://example.org/watch/123"),
+            ..Default::default()
         },
         "https://cdn.example.com/hls/master.m3u8",
     )
@@ -442,6 +493,7 @@ fn test_ytdlp_command_and_probe_honor_valid_referer_and_reject_unsafe_referer() 
                     proxy_arg: None,
                     cookies_file: None,
                     referer: Some(bad_ref),
+                    ..Default::default()
                 },
                 "bv*+ba/b",
                 "%(id)s.%(ext)s",
@@ -458,6 +510,7 @@ fn test_ytdlp_command_and_probe_honor_valid_referer_and_reject_unsafe_referer() 
                     proxy_arg: None,
                     cookies_file: None,
                     referer: Some(bad_ref),
+                    ..Default::default()
                 },
                 "https://cdn.example.com/hls/master.m3u8",
             )

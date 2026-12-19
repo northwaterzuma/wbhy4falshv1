@@ -72,8 +72,16 @@
             dlBtn.textContent = res.userHint;
             dlBtn.title = reason;
             dlBtn.style.background = "#b7791f";
-          } else {
+          } else if (
+            /native messaging host|disconnected|unreachable|forbidden|not found|exited/i.test(
+              reason
+            )
+          ) {
             dlBtn.textContent = "请先在 RustCatch 注册插件";
+            dlBtn.title = reason;
+            dlBtn.style.background = "#c53030";
+          } else {
+            dlBtn.textContent = `失败: ${String(reason).slice(0, 22)}`;
             dlBtn.title = reason;
             dlBtn.style.background = "#c53030";
           }
