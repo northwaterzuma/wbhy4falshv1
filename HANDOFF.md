@@ -440,6 +440,13 @@ build --release 均完成。证据：GitHub Actions run 页面。上一个稳定
 - CI 与本机解包实测：`main` Run `50302216753` **4/4 `success`**——契约套件（`25/25`）与 **Windows (`155158896014`)、Ubuntu (`155158895684`)、macOS arm64 (`155158895652`) 三平台均 140 passed across 40 binaries, max_failed=0, warns=0**；`verify_v064_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、从包内 `manifest.json` `"key"` 推导 ID 与默认 CLI 均精确等于 `dhijcoaeibjnahlopghmegilfdcebbef`、`WorkingSet_MB=115.78`、`CLEAN_EXIT_CODE=0`、`Referer` 403/200 E2E 全过。
 - 完整发布交接文档：[docs/handoff/HANDOFF_V064_RELEASE.md](docs/handoff/HANDOFF_V064_RELEASE.md)。
 
+## v0.6.5 发布：HLS SourceSpec 协议修复、`240p` 广告分片过滤与 `yt-dlp` Chrome TLS 回退（2026-12-19）
+
+- 提交与标签：`0d1644a` 已发布正式版 [`v0.6.5`](https://github.com/northwaterzuma/wbhy4falshv1/releases/tag/v0.6.5)（Release Run `50494766856` `success`，`rustcatch-win64-portable.zip` 大小 **213,980,649 B** / `204.07 MB`，SHA-256 `5c0c0ee57935673aa6c27a01a0368cde8f1f508168492683b7e27ac8fd8bd016`）。
+- 根因与改动：在 `protocol.rs` 为 `SourceSpec::Hls`/`Dash`/`CapturedFile` 的 `candidate_id` 增加 `#[serde(default)]` 并在 `extension/background.js` 发送精确 schema；加固 `filenameFromTitle`（防 `..` 与超 240B），过滤 `144/180/240p_h264_*` 广告分片与 `<512 KiB` 小视频并按优先级返回候选列表，`popup.js` 显示体积与透传 `referer`，`video.js` 不再把非桥接错误误报为“未注册插件”；在 `proc.rs`/`runner.rs` 接入 `--legacy-server-connect`、`--http-chunk-size 10M` 及遇 SSL EOF/403 自动切换 `--impersonate chrome` 单并发重试，在 `ytdlp_errors.rs` 补全 TLS EOF 中文诊断提示。
+- CI 与本机解包实测：`main` Run `50494762038` **4/4 `success`**（`windows-latest` 首跑因既有 `http_transfer_e2e` 耗时断言抖动失败，重跑后全绿）——契约套件（`25/25`）与 **Windows (`155807108603`)、Ubuntu (`155807110189`)、macOS arm64 (`155807142520`) 三平台均 143 passed across 40 binaries, max_failed=0, warns=0**；`verify_v065_release.py` 实测 `PE_SUBSYSTEM=2`、`RSRC_TYPES=[3, 14]`、`EXTENSION_V065_OK`、`YTDLP_IMPERSONATE_OK version=2026.12.12`、`Referer` 403/200 E2E 全过、`WorkingSet_MB=113.04`、`CLEAN_EXIT_CODE=0`。
+- 完整发布交接文档：[docs/handoff/HANDOFF_V065_RELEASE.md](docs/handoff/HANDOFF_V065_RELEASE.md)。
+
 
 
 
